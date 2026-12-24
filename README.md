@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/peer-bot-logo-horizontal-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo/peer-bot-logo-horizontal.svg" />
+    <img src="./assets/logo/peer-bot-logo-horizontal.svg" alt="peer-bot" width="360" />
+  </picture>
+</p>
+
 # `peer-bot` — 运行在 Mac 本地的开放式个人技术分身飞书 Bot
 
 `peer-bot` 是一个运行在开发者各自 Mac 本机、通过飞书开放平台 **WebSocket 长连接**接入（无需云服务器与公网域名）的个人技术分身。
@@ -48,7 +56,7 @@ pnpm onboard
 ```bash
 pnpm feishu:register
 ```
-按终端输出的链接在已登录飞书的浏览器或手机飞书点击确认即可完成创建与发布。
+按终端输出的链接在已登录飞书的浏览器或手机飞书点击确认即可完成创建与发布。如需设置飞书机器人头像，可直接上传 [assets/logo/peer-bot-avatar.png](./assets/logo/peer-bot-avatar.png)（完整 Logo 套件与配色规范见 [assets/logo/BRAND.md](./assets/logo/BRAND.md)）。
 
 > 如需手动在 [飞书开放平台](https://open.feishu.cn/app) 自建企业应用，开通 `im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`、`contact:user.base:readonly`，启动 `pnpm dev` 后将「事件配置（`im.message.receive_v1`）」与「回调配置（`card.action.trigger`）」均切换为**使用长连接接收**并发布版本即可。
 
