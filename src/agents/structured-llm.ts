@@ -17,6 +17,33 @@ export interface DistilledBrainRule {
   detail: string;
 }
 
+export interface AutoBrainRuleDecision {
+  shouldSave: boolean;
+  rule?: DistilledBrainRule;
+}
+
+const TRIVIAL_OWNER_REPLY_REGEX =
+  /^(ok|okay|lgtm|好|好的|行|可以|收到|了解|知道了|没问题|先合吧|合吧|合了|已看|已处理|已合|我去合|我看下|稍等|同意|通过|pass|ship it)[！!。.~～，,\s]*$/i;
+
+const REUSABLE_RULE_SIGNAL_REGEX =
+  /(严禁|禁止|绝对不能|红线|一票否决|必须|不要在|不能直接|以后都|统一用|统一走|原则上|默认都|建议以后|踩坑|教训|之前遇到过|会导致|OOM|死锁|事故|回滚|兼容性|不要引入)/i;
+
+export function buildFallbackAutoBrainDecision(params: {
+  ownerDecisionText: string;
+}): AutoBrainRuleDecision {
+  const cleaned = params.ownerDecisionText.trim();
+  if (cleaned.length < 10 || TRIVIAL_OWNER_REPLY_REGEX.test(cleaned)) {
+    return { shouldSave: false };
+  }
+  if (!REUSABLE_RULE_SIGNAL_REGEX.test(cleaned)) {
+    return { shouldSave: false };
+  }
+  return {
+    shouldSave: true,
+    rule: buildFallbackBrainRule({ ownerDecisionText: cleaned }),
+  };
+}
+
 export function buildFallbackOwnerBrief(params: {
   topicLabel: string;
   question: string;
@@ -310,4 +337,78 @@ export async function distillBrainRule(params: {
   });
 
   return structured ?? fallback;
+}
+
+/**
+ * Silently evaluates whether an owner's reply contains a general, reusable engineering
+ * rule/preference/lesson worth persisting to `brain/*.md`.
+ * One-off approvals ("LGTM", "先合吧", "我下午看") return `{ shouldSave: false }`.
+ */
+export async function maybeDistillBrainRule(params: {
+  config: PeerBotConfig;
+  ownerDecisionText: string;
+  contextSummary?: string;
+}): Promise<AutoBrainRuleDecision> {
+  const cleaned = params.ownerDecisionText.trim();
+  if (cleaned.length < 8 || TRIVIAL_OWNER_REPLY_REGEX.test(cleaned)) {
+    return { shouldSave: false };
+  }
+
+  const fallback = buildFallbackAutoBrainDecision({
+    ownerDecisionText: cleaned,
+  });
+
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['shouldSave', 'targetFile', 'title', 'detail'],
+    properties: {
+      shouldSave: { type: 'boolean' },
+      targetFile: {
+        type: 'string',
+        enum: ['REDLINES.md', 'PREFS.md', 'LESSONS.md'],
+      },
+      title: { type: 'string' },
+      detail: { type: 'string' },
+    },
+  };
+
+  const prompt = [
+    '判断主人的这条回复是否包含「值得长期沉淀到 `brain/*.md` 的通用工程规则、代码偏好或踩坑经验」。',
+    '严格宁缺毋滥：',
+    '- 如果只是一次性拍板、寒暄、日程说明或针对单个 PR 的临时放行（例如“LGTM”“先合吧”“我晚点看”“这个需求先按产品说的做”），必须将 `shouldSave` 设为 `false`；',
+    '- 只有当其中包含可复用到未来 PR / 架构判断的明确原则、红线或踩坑教训时，才将 `shouldSave` 设为 `true`，并提炼去口语化的 `title` 与 `detail`。',
+    '- 分类：`REDLINES.md`（绝对禁止/红线）、`PREFS.md`（工程品味/架构偏好）、`LESSONS.md`（历史踩坑/隐性约束）。',
+    params.contextSummary ? `- 背景上下文: ${params.contextSummary.slice(0, 600)}` : '',
+    `- 主人原话: ${cleaned}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const structured = await runStructuredAgentJson<{
+    shouldSave: boolean;
+    targetFile: DistilledBrainRule['targetFile'];
+    title: string;
+    detail: string;
+  }>({
+    config: params.config,
+    schema,
+    prompt,
+    timeoutMs: 45_000,
+  });
+
+  if (!structured) {
+    return fallback;
+  }
+  if (!structured.shouldSave || !structured.title.trim() || !structured.detail.trim()) {
+    return { shouldSave: false };
+  }
+  return {
+    shouldSave: true,
+    rule: {
+      targetFile: structured.targetFile,
+      title: structured.title.trim(),
+      detail: structured.detail.trim(),
+    },
+  };
 }

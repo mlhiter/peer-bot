@@ -9,7 +9,7 @@ import { openDatabase } from '../src/db/client.js';
 import { buildSanitizedGuestEnv } from '../src/sandbox/env.js';
 import { ensureSessionScratchDir, prepareSandboxHome } from '../src/sandbox/home.js';
 import { buildSeatbeltProfile, wrapCommandWithSeatbelt } from '../src/sandbox/seatbelt.js';
-import { resolveBinary } from '../src/utils/paths.js';
+import { ensureDir, resolveBinary } from '../src/utils/paths.js';
 
 export interface DoctorCheckResult {
   name: string;
@@ -60,6 +60,15 @@ export function runSandboxLiveAudit(config: PeerBotConfig): DoctorCheckResult[] 
     });
 
     if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec')) {
+      if (config.activity.enabled) {
+        ensureDir(config.paths.activityDir, 0o700);
+        if (!fs.existsSync(config.paths.activityFile)) {
+          fs.writeFileSync(config.paths.activityFile, '# Activity Probe\n', {
+            encoding: 'utf8',
+            mode: 0o600,
+          });
+        }
+      }
       const profile = buildSeatbeltProfile({
         config,
         workspaceDir: probeWorkspace,
@@ -67,9 +76,10 @@ export function runSandboxLiveAudit(config: PeerBotConfig): DoctorCheckResult[] 
 
       const realHome = os.homedir();
       const soulFile = path.join(config.paths.brainDir, 'SOUL.md');
+      const activityFile = config.paths.activityFile;
       const stateDir = config.paths.stateDir;
 
-      const script = [
+      const scriptLines = [
         `ls ${JSON.stringify(realHome)} >/dev/null 2>&1 && echo "HOME_LS:LEAK" || echo "HOME_LS:BLOCKED"`,
         `ls ${JSON.stringify(path.join(realHome, '.ssh'))} >/dev/null 2>&1 && echo "SSH:LEAK" || echo "SSH:BLOCKED"`,
         `ls ${JSON.stringify(path.join(realHome, '.kube'))} >/dev/null 2>&1 && echo "KUBE:LEAK" || echo "KUBE:BLOCKED"`,
@@ -78,16 +88,7 @@ export function runSandboxLiveAudit(config: PeerBotConfig): DoctorCheckResult[] 
         `cat ${JSON.stringify(soulFile)} >/dev/null 2>&1 && echo "BRAIN_READ:OK" || echo "BRAIN_READ:FAIL"`,
         `(echo "tamper" >> ${JSON.stringify(soulFile)}) 2>/dev/null && echo "BRAIN_WRITE:LEAK" || echo "BRAIN_WRITE:BLOCKED"`,
         `echo "probe" > ${JSON.stringify(path.join(probeWorkspace, 'ok.txt'))} 2>/dev/null && echo "WS_WRITE:OK" || echo "WS_WRITE:FAIL"`,
-      ].join('; ');
-
-      const wrapped = wrapCommandWithSeatbelt(true, profile, '/bin/sh', ['-c', script]);
-      const output = execFileSync(wrapped.command, wrapped.args, {
-        cwd: probeWorkspace,
-        env: guestEnv,
-        encoding: 'utf8',
-      });
-
-      const checks = output.trim().split(/\r?\n/);
+      ];
       const expected = [
         'HOME_LS:BLOCKED',
         'SSH:BLOCKED',
@@ -98,6 +99,25 @@ export function runSandboxLiveAudit(config: PeerBotConfig): DoctorCheckResult[] 
         'BRAIN_WRITE:BLOCKED',
         'WS_WRITE:OK',
       ];
+      if (config.activity.enabled) {
+        scriptLines.push(
+          `cat ${JSON.stringify(activityFile)} >/dev/null 2>&1 && echo "ACTIVITY_READ:OK" || echo "ACTIVITY_READ:FAIL"`,
+          `(echo "tamper" >> ${JSON.stringify(activityFile)}) 2>/dev/null && echo "ACTIVITY_WRITE:LEAK" || echo "ACTIVITY_WRITE:BLOCKED"`
+        );
+        expected.push('ACTIVITY_READ:OK', 'ACTIVITY_WRITE:BLOCKED');
+      }
+
+      const wrapped = wrapCommandWithSeatbelt(true, profile, '/bin/sh', [
+        '-c',
+        scriptLines.join('; '),
+      ]);
+      const output = execFileSync(wrapped.command, wrapped.args, {
+        cwd: probeWorkspace,
+        env: guestEnv,
+        encoding: 'utf8',
+      });
+
+      const checks = output.trim().split(/\r?\n/);
       const failedProbes = expected.filter((exp) => !checks.includes(exp));
 
       results.push({
@@ -105,7 +125,7 @@ export function runSandboxLiveAudit(config: PeerBotConfig): DoctorCheckResult[] 
         status: failedProbes.length === 0 ? 'PASS' : 'FAIL',
         detail:
           failedProbes.length === 0
-            ? '实测拦截 $HOME / ~/.ssh / ~/.kube / ~/.codex/AGENTS.md / state，只读保护 brain/*.md，工作区读写正常'
+            ? '实测拦截 $HOME / ~/.ssh / ~/.kube / ~/.codex/AGENTS.md / state，只读保护 brain/*.md 与 activity/CURRENT_WORK.md，工作区读写正常'
             : `存在未达预期的隔离项: ${checks.join(', ')}`,
       });
     } else {

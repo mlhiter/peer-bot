@@ -77,6 +77,28 @@ const RawConfigSchema = z.object({
       excludeProjects: z.array(z.string()).default([]),
     })
     .default({}),
+  githubReview: z
+    .object({
+      mode: z.enum(['auto', 'manual', 'off']).default('auto'),
+      autoResolveThreads: z.boolean().default(true),
+      requestChangesOnBlocker: z.boolean().default(true),
+    })
+    .default({}),
+  escalation: z
+    .object({
+      mode: z.enum(['smart', 'decision_only', 'off']).default('smart'),
+    })
+    .default({}),
+  session: z
+    .object({
+      idleResetHours: z.number().positive().max(168).default(6),
+    })
+    .default({}),
+  brain: z
+    .object({
+      autoLearn: z.boolean().default(true),
+    })
+    .default({}),
 });
 
 export interface RuntimePaths {
@@ -233,6 +255,34 @@ export function loadConfig(opts?: {
   if (activityWorkspaceRoots !== undefined) base.activity.workspaceRoots = activityWorkspaceRoots;
   const activityExclude = parseListEnv(env.PEER_BOT_ACTIVITY_EXCLUDE_PROJECTS, ',');
   if (activityExclude !== undefined) base.activity.excludeProjects = activityExclude;
+
+  const ghReviewMode = env.PEER_BOT_GITHUB_REVIEW_MODE?.trim().toLowerCase();
+  if (ghReviewMode === 'auto' || ghReviewMode === 'manual' || ghReviewMode === 'off') {
+    base.githubReview.mode = ghReviewMode;
+  }
+  const ghReviewAutoResolve = parseBoolEnv(env.PEER_BOT_GITHUB_REVIEW_AUTO_RESOLVE);
+  if (ghReviewAutoResolve !== undefined) {
+    base.githubReview.autoResolveThreads = ghReviewAutoResolve;
+  }
+  const ghReviewReqChanges = parseBoolEnv(env.PEER_BOT_GITHUB_REVIEW_REQUEST_CHANGES_ON_BLOCKER);
+  if (ghReviewReqChanges !== undefined) {
+    base.githubReview.requestChangesOnBlocker = ghReviewReqChanges;
+  }
+
+  const escMode = env.PEER_BOT_ESCALATION_MODE?.trim().toLowerCase();
+  if (escMode === 'smart' || escMode === 'decision_only' || escMode === 'off') {
+    base.escalation.mode = escMode;
+  }
+
+  const idleResetHours = parseIntEnv(env.PEER_BOT_SESSION_IDLE_RESET_HOURS);
+  if (idleResetHours !== undefined) {
+    base.session.idleResetHours = idleResetHours;
+  }
+
+  const autoLearn = parseBoolEnv(env.PEER_BOT_BRAIN_AUTO_LEARN);
+  if (autoLearn !== undefined) {
+    base.brain.autoLearn = autoLearn;
+  }
 
   const validated = RawConfigSchema.parse(base);
   const projectRoot = resolveProjectRoot();

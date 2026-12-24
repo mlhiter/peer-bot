@@ -119,6 +119,10 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     ...(input.additionalReadOnlyPaths ?? []).map(safeRealpath),
   ]);
 
+  if (input.config.activity.enabled && fs.existsSync(input.config.paths.activityDir)) {
+    readOnlySubpaths.add(safeRealpath(input.config.paths.activityDir));
+  }
+
   if (input.bareRepoDir && fs.existsSync(input.bareRepoDir)) {
     readOnlySubpaths.add(safeRealpath(input.bareRepoDir));
   }

@@ -5,14 +5,19 @@ import {
   type PeerBotConfig,
 } from '../config.js';
 import type { BrainStore } from '../brain/store.js';
-import type { PeerBotRepository, SessionRecord, TaskKind } from '../db/repositories.js';
+import type { OwnerActivityTracker } from '../activity/tracker.js';
+import type {
+  EscalationKind,
+  OwnerBriefPayload,
+  PeerBotRepository,
+  SessionRecord,
+  TaskKind,
+} from '../db/repositories.js';
 import {
-  buildGuestTaskCard,
+  buildManualGitHubReviewSyncCard,
   buildOwnerBriefCard,
-  buildPausedNoticeCard,
-  type GuestCardState,
+  truncateForFeishuMessage,
 } from '../feishu/cards.js';
-import { ThrottledCardStreamer } from '../feishu/streamer.js';
 import type { FeishuMessenger, InboundMessageEvent } from '../feishu/types.js';
 import { ensureSessionScratchDir } from '../sandbox/home.js';
 import {
@@ -20,10 +25,24 @@ import {
   type GitHubHostClient,
   type PrMetadata,
 } from '../workspace/github.js';
+import {
+  buildPreparedGitHubReviewSync,
+  extractStructuredGitHubReview,
+  type GitHubReviewSyncResult,
+  type PreparedGitHubReviewSync,
+} from '../workspace/github-review.js';
 import type { WorktreeManager } from '../workspace/worktree.js';
 import { buildGuestTurnPrompt } from '../agents/prompt.js';
-import { generateOwnerBrief } from '../agents/structured-llm.js';
+import { buildFallbackOwnerBrief } from '../agents/structured-llm.js';
 import type { AgentRunner } from '../agents/types.js';
+import {
+  detectExplicitColleagueEscalationRequest,
+  extractStructuredEscalation,
+  hasNaturalEscalationMention,
+  stripAllInternalBlocks,
+  type EscalationDecisionLevel,
+  type StructuredEscalationSignal,
+} from './escalation.js';
 import type { SerialTaskQueue } from './queue.js';
 import { logger } from '../utils/logger.js';
 
@@ -35,16 +54,56 @@ export interface GuestControllerDeps {
   queue: SerialTaskQueue;
   github: GitHubHostClient;
   worktrees: WorktreeManager;
+  activityTracker?: Pick<OwnerActivityTracker, 'ensureFresh' | 'readCurrentMarkdown'> | null;
   runnerFactory: (engine: SessionRecord['engine']) => AgentRunner;
 }
 
+const RECHECK_INTENT_REGEX = /(再看|复查|push|推了|改好|修了|更新了|重跑|recheck)/i;
+
 export class GuestController {
-  private readonly escalatingCards = new Set<string>();
+  private readonly syncingTasks = new Set<string>();
 
   constructor(private readonly deps: GuestControllerDeps) {}
 
   private buildSessionKey(chatId: string): string {
     return `p2p:${chatId}`;
+  }
+
+  private isOwnerUser(openId: string): boolean {
+    return Boolean(this.deps.config.owner.openId && openId === this.deps.config.owner.openId);
+  }
+
+  private async sendColleagueReply(
+    chatId: string,
+    markdown: string,
+    replyToMessageId?: string
+  ): Promise<string> {
+    const content = truncateForFeishuMessage(markdown);
+    if (typeof this.deps.messenger.sendPostToChat === 'function') {
+      return this.deps.messenger.sendPostToChat(chatId, content, replyToMessageId);
+    }
+    return this.deps.messenger.sendTextToChat(chatId, content, replyToMessageId);
+  }
+
+  private formatGitHubReviewLine(sync: GitHubReviewSyncResult): string | null {
+    if (sync.state !== 'synced') return null;
+    const parts: string[] = [];
+    if (sync.inlineCommentCount > 0) {
+      parts.push(`${sync.inlineCommentCount} 条行评`);
+    }
+    if (sync.resolvedThreadCount > 0) {
+      parts.push(`自动 Resolve ${sync.resolvedThreadCount} 条旧 thread`);
+    }
+    if (sync.repliedThreadCount > 0) {
+      parts.push(`回复了 ${sync.repliedThreadCount} 条旧 thread`);
+    }
+    if (parts.length === 0 && !sync.reviewUrl) {
+      return null;
+    }
+    const target = sync.reviewUrl ? `[GitHub PR](${sync.reviewUrl})` : 'GitHub PR';
+    return parts.length > 0
+      ? `行评也顺手同步到 ${target} 了（${parts.join('，')}）。`
+      : `评审意见已顺手同步到 ${target}。`;
   }
 
   async handleInboundMessage(event: InboundMessageEvent): Promise<void> {
@@ -58,7 +117,7 @@ export class GuestController {
 
     const sessionKey = this.buildSessionKey(event.chatId);
 
-    // Guest slash commands
+    // Quiet power-user reset shortcut (never pushed in UI)
     if (text === '/new' || text === '/reset') {
       this.deps.repo.resetActiveSession({
         sessionKey,
@@ -69,7 +128,7 @@ export class GuestController {
       });
       await this.deps.messenger.sendTextToChat(
         event.chatId,
-        `🆕 已开启全新话题上下文。你可以直接发送 GitHub PR 链接触发本地验证与 Review，或自由提问架构、代码设计与历史踩坑问题。`,
+        '好，新聊一个，说吧。',
         event.messageId
       );
       return;
@@ -78,13 +137,19 @@ export class GuestController {
     if (text === '/help') {
       await this.deps.messenger.sendTextToChat(
         event.chatId,
-        [
-          `👋 你好，我是 ${this.deps.config.owner.name} 的本地技术分身（${this.deps.config.feishu.botName}）：`,
-          `1. **发 PR 链接**：自动在独立沙箱检出 git worktree，结合 ${this.deps.config.owner.name} 的红线与偏好做 Review 与定向本地验证；Push 新提交后可直接说“改好了再看下”增量复查。`,
-          `2. **自由问答**：同一会话内随时探讨代码设计、架构背景、历史踩坑经验。`,
-          `3. **转交本人**：分身回复卡片下方可一键「转给 ${this.deps.config.owner.name} 确认」，本人拍板后会自动回流到这里。`,
-          `4. **重置话题**：发送 \`/new\` 可开启全新会话上下文。`,
-        ].join('\n'),
+        `直接发 PR 链接或者代码问题给我就行，看完回复你；需要拍板或高风险的地方我会顺手同步给 ${this.deps.config.owner.name}。`,
+        event.messageId
+      );
+      return;
+    }
+
+    // Check PR links against allowedRepos whitelist upfront
+    const prLinks = extractGitHubPrLinks(text);
+    const primaryPrLink = prLinks[0] ?? null;
+    if (primaryPrLink && !isRepoAllowed(this.deps.config, primaryPrLink.fullRepo)) {
+      await this.deps.messenger.sendTextToChat(
+        event.chatId,
+        `\`${primaryPrLink.fullRepo}\` 这边我没权限拉代码，你可以直接贴下相关片段或者问题描述，咱直接聊。`,
         event.messageId
       );
       return;
@@ -97,6 +162,52 @@ export class GuestController {
       guestName,
       engine: this.deps.config.agent.defaultEngine,
     });
+
+    // Respect owner /pause mode: friendly plain reply + auto-forward to owner (zero buttons!)
+    const pauseState = this.deps.repo.getPauseState();
+    if (pauseState.paused && !this.isOwnerUser(event.senderOpenId)) {
+      const reasonPart = pauseState.reason ? `（${pauseState.reason}）` : '';
+      const replyText = `${this.deps.config.owner.name} 这会儿不太方便处理${reasonPart}，我先帮你把话带给他，等他空了看。`;
+      const guestReplyMsgId = await this.deps.messenger.sendTextToChat(
+        event.chatId,
+        replyText,
+        event.messageId
+      );
+      await this.deliverAutonomousEscalation({
+        session,
+        taskId: null,
+        guestName,
+        guestReplyMessageId: guestReplyMsgId,
+        level: 'decision',
+        riskLevel: 'medium',
+        headline: `暂停期间来自 ${guestName} 的消息`,
+        summary: text.slice(0, 220),
+        reason: `当前处于暂停状态${reasonPart}，已自动转交给你。`,
+        verificationSummary: null,
+        pr: primaryPrLink
+          ? {
+              repo: primaryPrLink.fullRepo,
+              number: primaryPrLink.prNumber,
+              url: primaryPrLink.url,
+              title: null,
+            }
+          : null,
+      });
+      return;
+    }
+
+    // Automatic invisible context switching so colleagues never manage "sessions"
+    session = this.maybeAutoSwitchSession({
+      session,
+      sessionKey,
+      chatId: event.chatId,
+      guestOpenId: event.senderOpenId,
+      guestName,
+      text,
+      primaryPrLink,
+      nowMs: event.createTimeMs || Date.now(),
+    });
+
     if (session.engine !== this.deps.config.agent.defaultEngine) {
       session =
         this.deps.repo.updateSession(session.id, {
@@ -105,80 +216,103 @@ export class GuestController {
         }) ?? session;
     }
 
-    // Respect owner /pause mode
-    const pauseState = this.deps.repo.getPauseState();
-    if (pauseState.paused && event.senderOpenId !== this.deps.config.owner.openId) {
-      const card = buildPausedNoticeCard({
-        botName: this.deps.config.feishu.botName,
-        ownerName: this.deps.config.owner.name,
-        reason: pauseState.reason,
-        sessionId: session.id,
-        guestMessage: text,
-      });
-      await this.deps.messenger.sendCardToChat(event.chatId, card, event.messageId);
-      return;
-    }
-
-    // Check PR links against allowedRepos whitelist upfront
-    const prLinks = extractGitHubPrLinks(text);
-    const primaryPrLink = prLinks[0];
-    if (primaryPrLink && !isRepoAllowed(this.deps.config, primaryPrLink.fullRepo)) {
-      await this.deps.messenger.sendTextToChat(
-        event.chatId,
-        `⚠️ 仓库 \`${primaryPrLink.fullRepo}\` 当前未在 ${this.deps.config.owner.name} 配置的允许本地检出白名单（\`allowedRepos\`）中，分身不会自动拉取该仓库代码。\n你仍可直接描述具体技术问题与我讨论，或让 ${this.deps.config.owner.name} 将该仓库加入白名单。`,
-        event.messageId
-      );
-      return;
-    }
-
     const kind: TaskKind = primaryPrLink ? 'pr_review' : 'chat';
     await this.enqueueGuestTurn({
       session,
+      guestOpenId: event.senderOpenId,
       guestName,
       userMessage: text,
       kind,
       replyToMessageId: event.messageId,
-      explicitPrLink: primaryPrLink ?? null,
+      explicitPrLink: primaryPrLink,
       forcePrRecheck: false,
     });
   }
 
-  async triggerPrRecheck(params: {
-    sessionId: string;
-    operatorOpenId: string;
-    operatorName?: string;
-    replyToMessageId?: string;
-  }): Promise<void> {
-    const session = this.deps.repo.getSessionById(params.sessionId);
-    if (!session || !session.activeRepo || !session.activePrNumber) {
-      if (session) {
-        await this.deps.messenger.sendTextToChat(
-          session.chatId,
-          '当前会话尚未绑定任何 GitHub PR，请先发送一条 PR 链接。'
-        );
-      }
-      return;
+  private maybeAutoSwitchSession(params: {
+    session: SessionRecord;
+    sessionKey: string;
+    chatId: string;
+    guestOpenId: string;
+    guestName: string;
+    text: string;
+    primaryPrLink: { fullRepo: string; prNumber: number; url: string } | null;
+    nowMs: number;
+  }): SessionRecord {
+    const { session, primaryPrLink, text, nowMs } = params;
+    const hasPriorTurn = Boolean(session.lastTurnQuestion || session.engineSessionId);
+    if (!hasPriorTurn) return session;
+
+    // 1. Switched to a different PR link -> start fresh context automatically
+    if (
+      primaryPrLink &&
+      session.activeRepo &&
+      session.activePrNumber &&
+      (session.activeRepo.toLowerCase() !== primaryPrLink.fullRepo.toLowerCase() ||
+        session.activePrNumber !== primaryPrLink.prNumber)
+    ) {
+      logger.info(
+        `Auto-switching session for ${params.sessionKey}: PR ${session.activeRepo}#${session.activePrNumber} -> ${primaryPrLink.fullRepo}#${primaryPrLink.prNumber}`
+      );
+      return this.deps.repo.resetActiveSession({
+        sessionKey: params.sessionKey,
+        chatId: params.chatId,
+        guestOpenId: params.guestOpenId,
+        guestName: params.guestName,
+        engine: this.deps.config.agent.defaultEngine,
+      });
     }
 
-    const guestName =
-      params.operatorName ||
-      session.guestName ||
-      (await this.deps.messenger.resolveUserName(params.operatorOpenId)) ||
-      '同事';
+    // 2. Idle timeout reset when starting an unrelated new conversation (preserve PR rechecks even after hours)
+    const idleMs = Math.max(1, this.deps.config.session.idleResetHours) * 3_600_000;
+    const isIdleExpired = nowMs - session.updatedAt >= idleMs;
+    if (isIdleExpired && !primaryPrLink) {
+      const mentionsActivePr =
+        Boolean(session.activePrNumber) &&
+        (RECHECK_INTENT_REGEX.test(text) ||
+          text.includes(`#${session.activePrNumber}`) ||
+          /这个\s*pr|上面那个\s*pr/i.test(text));
+      if (!mentionsActivePr) {
+        logger.info(
+          `Auto-resetting idle session ${session.id} (${params.sessionKey}) after >= ${this.deps.config.session.idleResetHours}h`
+        );
+        return this.deps.repo.resetActiveSession({
+          sessionKey: params.sessionKey,
+          chatId: params.chatId,
+          guestOpenId: params.guestOpenId,
+          guestName: params.guestName,
+          engine: this.deps.config.agent.defaultEngine,
+        });
+      }
+    }
 
-    await this.enqueueGuestTurn({
-      session,
-      guestName,
-      userMessage: `请拉取 ${session.activeRepo}#${session.activePrNumber} 的最新远端提交，针对上次审查后的增量改动进行复查与定向本地验证。`,
-      kind: 'pr_recheck',
-      replyToMessageId: params.replyToMessageId,
-      explicitPrLink: null,
-      forcePrRecheck: true,
-    });
+    // 3. Pure Q&A mentioning a different whitelisted repo when not talking about the active PR
+    if (!primaryPrLink && !RECHECK_INTENT_REGEX.test(text)) {
+      const mentionedRepo = detectMentionedAllowedRepo(this.deps.config, text);
+      if (
+        mentionedRepo &&
+        session.activeRepo &&
+        mentionedRepo.toLowerCase() !== session.activeRepo.toLowerCase()
+      ) {
+        logger.info(
+          `Auto-switching session for ${params.sessionKey}: repo ${session.activeRepo} -> ${mentionedRepo}`
+        );
+        return this.deps.repo.resetActiveSession({
+          sessionKey: params.sessionKey,
+          chatId: params.chatId,
+          guestOpenId: params.guestOpenId,
+          guestName: params.guestName,
+          engine: this.deps.config.agent.defaultEngine,
+        });
+      }
+    }
+
+    return session;
   }
 
   private async enqueueGuestTurn(params: {
     session: SessionRecord;
+    guestOpenId: string;
     guestName: string;
     userMessage: string;
     kind: TaskKind;
@@ -194,72 +328,48 @@ export class GuestController {
       prompt: params.userMessage,
     });
 
+    // Subtle human-like ack: add "OnIt" emoji reaction on the colleague's message (no noisy progress cards!)
+    let reactionId: string | null = null;
+    if (params.replyToMessageId && typeof messenger.addReaction === 'function') {
+      reactionId = await messenger.addReaction(params.replyToMessageId, 'OnIt');
+    }
+
     const willQueue = Boolean(queue.stats.runningTaskId) || queue.stats.queuedCount > 0;
-    const initialPosition = queue.stats.queuedCount + (queue.stats.runningTaskId ? 1 : 0);
+    if (willQueue) {
+      await messenger.sendTextToChat(
+        params.session.chatId,
+        '前面还在看一个东西，马上轮到你哈。',
+        params.replyToMessageId
+      );
+    }
 
-    const cardState: GuestCardState = {
-      botName: config.feishu.botName,
-      ownerName: config.owner.name,
-      sessionId: params.session.id,
-      taskId: task.id,
-      phase: willQueue ? 'queued' : 'running',
-      queuePosition: initialPosition,
-      repoLabel: params.explicitPrLink?.fullRepo ?? params.session.activeRepo,
-      prNumber: params.explicitPrLink?.prNumber ?? params.session.activePrNumber,
-      prUrl: params.explicitPrLink?.url ?? params.session.activePrUrl,
-      checkedOutSha: params.session.lastReviewedSha,
-      progressLogs: ['正在初始化任务...'],
-    };
-
-    const cardMessageId = await messenger.sendCardToChat(
-      params.session.chatId,
-      buildGuestTaskCard(cardState),
-      params.replyToMessageId
-    );
-    repo.updateTask(task.id, { cardMessageId });
-
-    const streamer = new ThrottledCardStreamer(messenger, cardMessageId, 1000);
-    const pushProgress = (logLine?: string, partialText?: string) => {
-      if (logLine) {
-        const last = cardState.progressLogs?.[cardState.progressLogs.length - 1];
-        if (last !== logLine) {
-          cardState.progressLogs = [...(cardState.progressLogs ?? []), logLine].slice(-8);
-        }
+    const cleanupReaction = async () => {
+      if (reactionId && params.replyToMessageId && typeof messenger.removeReaction === 'function') {
+        await messenger.removeReaction(params.replyToMessageId, reactionId);
+        reactionId = null;
       }
-      if (partialText !== undefined) {
-        cardState.answerMarkdown = partialText;
-      }
-      streamer.scheduleUpdate(buildGuestTaskCard(cardState));
     };
 
     queue.enqueue({
       taskId: task.id,
       sessionId: params.session.id,
-      onQueuePositionChange: (pos) => {
-        if (cardState.phase === 'queued') {
-          cardState.queuePosition = pos;
-          streamer.scheduleUpdate(buildGuestTaskCard(cardState));
-        }
-      },
       onCancelledWhileQueued: async () => {
         repo.updateTask(task.id, {
           status: 'cancelled',
           finishedAt: Date.now(),
         });
-        cardState.phase = 'cancelled';
-        await streamer.flushFinal(buildGuestTaskCard(cardState));
+        await cleanupReaction();
       },
       execute: async (signal) => {
         const latestSession = repo.getSessionById(params.session.id) ?? params.session;
         repo.updateTask(task.id, { status: 'running', startedAt: Date.now() });
-        cardState.phase = 'running';
-        pushProgress('已开始执行，正在解析代码与会话上下文...');
 
         try {
           let cwd = latestSession.worktreePath || '';
           let bareRepoDir: string | null = null;
           let gitWorktreeAdminDir: string | null = null;
           let prContext: PrMetadata | null = null;
+          let isPrReviewTurn = false;
           let incrementalInfo: {
             previousSha: string;
             newSha: string;
@@ -272,9 +382,7 @@ export class GuestController {
 
           // Case 1: Explicit PR link in this message
           if (params.explicitPrLink) {
-            pushProgress(
-              `正在拉取 PR 元数据与变更: \`${params.explicitPrLink.fullRepo}#${params.explicitPrLink.prNumber}\`...`
-            );
+            isPrReviewTurn = true;
             prContext = await this.deps.github.fetchFullPrContext(
               params.explicitPrLink.fullRepo,
               params.explicitPrLink.prNumber
@@ -285,9 +393,6 @@ export class GuestController {
               latestSession.activePrNumber === prContext.number;
             const prevSha = isSamePr ? latestSession.lastReviewedSha : null;
 
-            pushProgress(
-              `正在检出独立隔离 worktree (\`${prContext.headRefOid.slice(0, 7)}\`)...`
-            );
             const wt = await this.deps.worktrees.preparePrWorktree({
               pr: prContext,
               sessionId: latestSession.id,
@@ -309,11 +414,6 @@ export class GuestController {
               };
             }
 
-            cardState.repoLabel = prContext.repo;
-            cardState.prNumber = prContext.number;
-            cardState.prUrl = prContext.url;
-            cardState.checkedOutSha = wt.checkedOutSha;
-
             repo.updateSession(latestSession.id, {
               activeRepo: prContext.repo,
               activePrNumber: prContext.number,
@@ -323,22 +423,19 @@ export class GuestController {
               worktreePath: wt.worktreeDir,
             });
           } else if (targetPrRepo && targetPrNumber) {
-            // Case 2: Session already bound to a PR — check if guest pushed new commits (incremental recheck!)
+            // Case 2: Session already bound to a PR — check if guest pushed new commits
             const looksLikeRecheckRequest =
-              params.forcePrRecheck ||
-              /(再看|复查|push|推了|改好|修了|更新了|重跑|recheck)/i.test(params.userMessage);
+              params.forcePrRecheck || RECHECK_INTENT_REGEX.test(params.userMessage);
 
             if (looksLikeRecheckRequest || !cwd) {
-              pushProgress(`正在检查 \`${targetPrRepo}#${targetPrNumber}\` 远端最新提交...`);
+              isPrReviewTurn = looksLikeRecheckRequest;
               prContext = await this.deps.github.fetchFullPrContext(targetPrRepo, targetPrNumber);
               const prevSha = latestSession.lastReviewedSha;
 
               if (!cwd || prevSha !== prContext.headRefOid) {
-                pushProgress(
-                  prevSha && prevSha !== prContext.headRefOid
-                    ? `检测到新提交 \`${prevSha.slice(0, 7)} -> ${prContext.headRefOid.slice(0, 7)}\`，正在同步增量 worktree...`
-                    : `正在准备 PR worktree (\`${prContext.headRefOid.slice(0, 7)}\`)...`
-                );
+                if (prevSha && prevSha !== prContext.headRefOid) {
+                  isPrReviewTurn = true;
+                }
                 const wt = await this.deps.worktrees.preparePrWorktree({
                   pr: prContext,
                   sessionId: latestSession.id,
@@ -359,7 +456,6 @@ export class GuestController {
                   };
                 }
 
-                cardState.checkedOutSha = wt.checkedOutSha;
                 repo.updateSession(latestSession.id, {
                   activePrTitle: prContext.title,
                   lastReviewedSha: wt.checkedOutSha,
@@ -367,19 +463,11 @@ export class GuestController {
                 });
               } else {
                 bareRepoDir = this.deps.worktrees.getBareRepoDir(targetPrRepo);
-                gitWorktreeAdminDir = path.join(
-                  bareRepoDir,
-                  'worktrees',
-                  path.basename(cwd)
-                );
+                gitWorktreeAdminDir = path.join(bareRepoDir, 'worktrees', path.basename(cwd));
               }
             } else {
               bareRepoDir = this.deps.worktrees.getBareRepoDir(targetPrRepo);
-              gitWorktreeAdminDir = path.join(
-                bareRepoDir,
-                'worktrees',
-                path.basename(cwd)
-              );
+              gitWorktreeAdminDir = path.join(bareRepoDir, 'worktrees', path.basename(cwd));
             }
           } else {
             // Case 3: Pure Q&A without an active PR — auto-mount whitelisted repo if mentioned
@@ -387,7 +475,6 @@ export class GuestController {
             const repoToMount = latestSession.activeRepo ?? mentionedRepo;
             if (repoToMount && isRepoAllowed(config, repoToMount)) {
               if (!cwd) {
-                pushProgress(`正在挂载 \`${repoToMount}\` 只读隔离工作区...`);
                 const wt = await this.deps.worktrees.prepareRepoDefaultWorktree(
                   repoToMount,
                   latestSession.id
@@ -395,8 +482,6 @@ export class GuestController {
                 cwd = wt.worktreeDir;
                 bareRepoDir = wt.bareRepoDir;
                 gitWorktreeAdminDir = wt.gitWorktreeAdminDir;
-                cardState.repoLabel = repoToMount;
-                cardState.checkedOutSha = wt.checkedOutSha;
                 repo.updateSession(latestSession.id, {
                   activeRepo: repoToMount,
                   lastReviewedSha: wt.checkedOutSha,
@@ -404,11 +489,7 @@ export class GuestController {
                 });
               } else {
                 bareRepoDir = this.deps.worktrees.getBareRepoDir(repoToMount);
-                gitWorktreeAdminDir = path.join(
-                  bareRepoDir,
-                  'worktrees',
-                  path.basename(cwd)
-                );
+                gitWorktreeAdminDir = path.join(bareRepoDir, 'worktrees', path.basename(cwd));
               }
             } else {
               cwd = ensureSessionScratchDir(config, latestSession.id);
@@ -416,11 +497,30 @@ export class GuestController {
           }
 
           const brainSnapshot = this.deps.brain.readSnapshot();
+          const activitySummary = this.deps.activityTracker
+            ? await this.deps.activityTracker.ensureFresh().catch((err) => {
+                logger.warn('按需刷新主人工作状态摘要失败（继续执行任务）', err);
+                return this.deps.activityTracker?.readCurrentMarkdown() ?? null;
+              })
+            : null;
           const pendingOwnerNotes = repo.consumePendingOwnerNotes(latestSession.id);
           const strippedWithoutUrl = params.explicitPrLink
             ? params.userMessage.replace(params.explicitPrLink.url, '').trim()
             : params.userMessage.trim();
           const isBarePrLinkOnly = Boolean(params.explicitPrLink && strippedWithoutUrl.length < 4);
+          const openPeerBotThreads = (prContext?.reviewThreads ?? []).filter(
+            (t) => !t.isResolved && t.isPeerBot
+          );
+          const shouldCollectGitHubReview = Boolean(
+            prContext &&
+              isPrReviewTurn &&
+              config.githubReview.mode !== 'off' &&
+              prContext.state === 'OPEN'
+          );
+          const canAutoEscalate =
+            Boolean(config.owner.openId) &&
+            !this.isOwnerUser(params.guestOpenId) &&
+            config.escalation.mode !== 'off';
 
           const refreshedSession = repo.getSessionById(latestSession.id) ?? latestSession;
           const prompt = buildGuestTurnPrompt({
@@ -433,7 +533,12 @@ export class GuestController {
             pr: prContext,
             isBarePrLinkOnly,
             incrementalInfo,
+            openPeerBotThreads,
+            includeGitHubReviewOutput: shouldCollectGitHubReview,
+            includeEscalationOutput: canAutoEscalate,
             pendingOwnerNotes,
+            activitySummary,
+            activityFilePath: config.activity.enabled ? config.paths.activityFile : null,
           });
 
           const runner = this.deps.runnerFactory(refreshedSession.engine);
@@ -445,33 +550,160 @@ export class GuestController {
             gitWorktreeAdminDir,
             prompt,
             signal,
-            onProgress: (evt) => {
-              pushProgress(evt.detail, evt.partialText);
-            },
           });
+
+          const { structured: structuredReview } = extractStructuredGitHubReview(turnResult.answer);
+          const { signal: escalationSignal } = extractStructuredEscalation(turnResult.answer);
+          const cleanAnswer = stripAllInternalBlocks(turnResult.answer, { streaming: false });
+          const finalAnswerMarkdown = cleanAnswer || turnResult.answer.trim();
 
           const verificationSummary =
             turnResult.executedCommands.length > 0
               ? turnResult.executedCommands.slice(-6).join('; ')
-              : '纯静态代码审查与知识库核对（未执行 shell 构建命令）';
+              : '纯静态代码审查（未执行本地构建命令）';
+
+          let githubReviewPayloadJson: string | null = null;
+          let githubReviewSync: GitHubReviewSyncResult | null = null;
+
+          if (prContext && isPrReviewTurn && config.githubReview.mode !== 'off') {
+            if (prContext.state !== 'OPEN') {
+              githubReviewSync = {
+                state: 'skipped',
+                inlineCommentCount: 0,
+                resolvedThreadCount: 0,
+                repliedThreadCount: 0,
+                demotedCount: 0,
+                message: `PR 当前状态为 ${prContext.state}`,
+              };
+            } else {
+              const prepared = buildPreparedGitHubReviewSync({
+                repo: prContext.repo,
+                prNumber: prContext.number,
+                headSha: prContext.headRefOid,
+                botName: config.feishu.botName,
+                diffText: prContext.diffText,
+                displayMarkdown: finalAnswerMarkdown,
+                structured: structuredReview,
+                openPeerBotThreads,
+                executedCommands: turnResult.executedCommands,
+                autoResolveThreads: config.githubReview.autoResolveThreads,
+                requestChangesOnBlocker: config.githubReview.requestChangesOnBlocker,
+              });
+              githubReviewPayloadJson = JSON.stringify(prepared);
+
+              if (config.githubReview.mode === 'auto') {
+                githubReviewSync = await this.executeGitHubReviewSync(prepared);
+              } else {
+                githubReviewSync = {
+                  state: 'pending_manual',
+                  event: prepared.event,
+                  inlineCommentCount: prepared.inlineComments.length,
+                  resolvedThreadCount: prepared.resolvedThreads.length,
+                  repliedThreadCount: prepared.threadReplies.length,
+                  demotedCount: prepared.demotedFindingsCount,
+                };
+              }
+            }
+          }
+
+          // Determine whether to autonomously escalate to the owner
+          const resolvedEscalation = canAutoEscalate
+            ? this.resolveEscalationDecision({
+                userMessage: params.userMessage,
+                answerMarkdown: finalAnswerMarkdown,
+                signal: escalationSignal,
+                hasBlocker: Boolean(structuredReview?.hasBlocker),
+                pr: prContext,
+                session: refreshedSession,
+              })
+            : null;
+
+          // Compose clean, natural colleague message
+          let colleagueReply = finalAnswerMarkdown;
+          if (githubReviewSync) {
+            const ghLine = this.formatGitHubReviewLine(githubReviewSync);
+            if (ghLine) {
+              colleagueReply = `${colleagueReply}\n\n${ghLine}`;
+            }
+          }
+          if (
+            resolvedEscalation &&
+            !hasNaturalEscalationMention(colleagueReply, config.owner.name)
+          ) {
+            const noteLine =
+              resolvedEscalation.level === 'decision'
+                ? `这块我顺手同步给 ${config.owner.name} 了，等他看一眼确认完我告诉你。`
+                : `这块我顺手跟 ${config.owner.name} 同步了一声。`;
+            colleagueReply = `${colleagueReply}\n\n${noteLine}`;
+          }
 
           repo.updateSession(refreshedSession.id, {
             engineSessionId: turnResult.engineSessionId,
             lastTurnQuestion: params.userMessage,
-            lastTurnAnswer: turnResult.answer,
+            lastTurnAnswer: finalAnswerMarkdown,
             lastVerificationSummary: verificationSummary,
           });
 
+          let sentMessageId = '';
+          const shouldUseManualSyncCard = Boolean(
+            config.githubReview.mode === 'manual' &&
+              githubReviewSync &&
+              (githubReviewSync.state === 'pending_manual' || githubReviewSync.state === 'failed')
+          );
+
+          if (shouldUseManualSyncCard && githubReviewSync) {
+            sentMessageId = await messenger.sendCardToChat(
+              refreshedSession.chatId,
+              buildManualGitHubReviewSyncCard({
+                taskId: task.id,
+                sessionId: refreshedSession.id,
+                answerMarkdown: colleagueReply,
+                sync: githubReviewSync,
+              }),
+              params.replyToMessageId
+            );
+          } else {
+            sentMessageId = await this.sendColleagueReply(
+              refreshedSession.chatId,
+              colleagueReply,
+              params.replyToMessageId
+            );
+          }
+
           repo.updateTask(task.id, {
+            cardMessageId: sentMessageId || null,
             status: 'completed',
-            resultText: turnResult.answer,
+            resultText: finalAnswerMarkdown,
+            githubReviewPayload: githubReviewPayloadJson,
+            githubReviewResult: githubReviewSync ? JSON.stringify(githubReviewSync) : null,
             finishedAt: Date.now(),
           });
 
-          cardState.phase = 'completed';
-          cardState.answerMarkdown = turnResult.answer;
-          cardState.verificationCommands = turnResult.executedCommands;
-          await streamer.flushFinal(buildGuestTaskCard(cardState));
+          await cleanupReaction();
+
+          // Deliver autonomous escalation to owner after replying to colleague
+          if (resolvedEscalation) {
+            await this.deliverAutonomousEscalation({
+              session: repo.getSessionById(refreshedSession.id) ?? refreshedSession,
+              taskId: task.id,
+              guestName: params.guestName,
+              guestReplyMessageId: sentMessageId || null,
+              level: resolvedEscalation.level,
+              riskLevel: resolvedEscalation.riskLevel,
+              headline: resolvedEscalation.headline,
+              summary: resolvedEscalation.summary,
+              reason: resolvedEscalation.reason,
+              verificationSummary,
+              pr: prContext
+                ? {
+                    repo: prContext.repo,
+                    number: prContext.number,
+                    url: prContext.url,
+                    title: prContext.title,
+                  }
+                : null,
+            });
+          }
         } catch (err) {
           const isCancelled = signal.aborted;
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -483,79 +715,169 @@ export class GuestController {
             finishedAt: Date.now(),
           });
 
-          cardState.phase = isCancelled ? 'cancelled' : 'failed';
-          cardState.errorMessage = errMsg;
-          await streamer.flushFinal(buildGuestTaskCard(cardState));
+          await cleanupReaction();
+          if (!isCancelled) {
+            await messenger
+              .sendTextToChat(
+                latestSession.chatId,
+                `刚才看这块的时候卡住了，你可以再发一次或者直接找 ${config.owner.name} 看下。`,
+                params.replyToMessageId
+              )
+              .catch(() => {});
+          }
         }
       },
     });
   }
 
-  async handleEscalateToOwner(params: {
-    sessionId: string;
-    taskId?: string;
-    guestCardMessageId: string;
-    operatorOpenId: string;
-    operatorName?: string;
-    pausedRawMessage?: string;
-  }): Promise<void> {
-    const { config, repo, messenger } = this.deps;
-    if (!config.owner.openId) {
-      await messenger.sendTextToChat(
-        repo.getSessionById(params.sessionId)?.chatId ?? '',
-        `⚠️ 尚未在配置中绑定主人 PEER_BOT_OWNER_OPEN_ID，暂时无法转交简报。`
-      );
-      return;
+  private resolveEscalationDecision(params: {
+    userMessage: string;
+    answerMarkdown: string;
+    signal: StructuredEscalationSignal | null;
+    hasBlocker: boolean;
+    pr: PrMetadata | null;
+    session: SessionRecord;
+  }): {
+    level: Exclude<EscalationDecisionLevel, 'none'>;
+    riskLevel: OwnerBriefPayload['riskLevel'];
+    headline: string;
+    summary: string;
+    reason: string;
+  } | null {
+    const { config } = this.deps;
+    const explicitAsk = detectExplicitColleagueEscalationRequest(
+      params.userMessage,
+      config.owner.name
+    );
+
+    let level: EscalationDecisionLevel = params.signal?.level ?? 'none';
+    if (explicitAsk || params.hasBlocker) {
+      level = 'decision';
     }
 
-    // Prevent duplicate concurrent clicks on the same card
-    if (this.escalatingCards.has(params.guestCardMessageId)) return;
-    if (repo.getEscalationByGuestCardMessageId(params.guestCardMessageId)) return;
-    this.escalatingCards.add(params.guestCardMessageId);
+    if (level === 'none') return null;
+    if (config.escalation.mode === 'decision_only' && level === 'fyi') {
+      return null;
+    }
+
+    const topicLabel =
+      params.pr
+        ? `${params.pr.repo}#${params.pr.number} ${params.pr.title}`.trim()
+        : params.session.activeRepo && params.session.activePrNumber
+          ? `${params.session.activeRepo}#${params.session.activePrNumber} ${params.session.activePrTitle || ''}`.trim()
+          : params.session.activeRepo
+            ? `${params.session.activeRepo} 技术讨论`
+            : '技术问题确认';
+
+    const fallbackBrief = buildFallbackOwnerBrief({
+      topicLabel,
+      question: params.userMessage,
+      answer: params.answerMarkdown,
+    });
+
+    const riskLevel: OwnerBriefPayload['riskLevel'] = params.hasBlocker
+      ? 'blocker'
+      : params.signal?.riskLevel ?? (level === 'decision' ? fallbackBrief.riskLevel : 'low');
+
+    return {
+      level,
+      riskLevel,
+      headline: params.signal?.headline || fallbackBrief.headline,
+      summary: params.signal?.summary || fallbackBrief.conclusion,
+      reason:
+        params.signal?.reason ||
+        (explicitAsk
+          ? `同事希望转告你：${params.userMessage.slice(0, 140)}`
+          : fallbackBrief.decisionNeeded),
+    };
+  }
+
+  private async deliverAutonomousEscalation(params: {
+    session: SessionRecord;
+    taskId: string | null;
+    guestName: string;
+    guestReplyMessageId: string | null;
+    level: EscalationKind;
+    riskLevel: OwnerBriefPayload['riskLevel'];
+    headline: string;
+    summary: string;
+    reason: string;
+    verificationSummary: string | null;
+    pr: { repo: string; number: number; url: string; title: string | null } | null;
+  }): Promise<void> {
+    const { config, repo, messenger } = this.deps;
+    if (!config.owner.openId) return;
 
     try {
-      const session = repo.getSessionById(params.sessionId);
-      if (!session) return;
+      const targetRepo = params.pr?.repo ?? params.session.activeRepo;
+      const targetPrNumber = params.pr?.number ?? params.session.activePrNumber;
+      const targetPrUrl = params.pr?.url ?? params.session.activePrUrl;
+      const targetPrTitle = params.pr?.title ?? params.session.activePrTitle;
 
-      const guestName =
-        params.operatorName ||
-        session.guestName ||
-        (await messenger.resolveUserName(params.operatorOpenId)) ||
-        `同事(${params.operatorOpenId.slice(-6)})`;
+      const brief: OwnerBriefPayload = {
+        headline: params.headline.slice(0, 80),
+        riskLevel: params.riskLevel,
+        conclusion: params.summary.slice(0, 260),
+        verification: params.verificationSummary || '未执行本地命令',
+        decisionNeeded: params.reason.slice(0, 260),
+      };
 
-      const topicLabel =
-        session.activeRepo && session.activePrNumber
-          ? `${session.activeRepo}#${session.activePrNumber} ${session.activePrTitle || ''}`.trim()
-          : session.activeRepo
-            ? `${session.activeRepo} 技术确认`
-            : '技术咨询与拍板请求';
+      // Deduplicate active escalations for the same PR or same session
+      const existing =
+        targetRepo && targetPrNumber
+          ? repo.findActiveEscalationForPr(targetRepo, targetPrNumber)
+          : repo.findActiveEscalationForSession(params.session.id);
 
-      const question = params.pausedRawMessage || session.lastTurnQuestion || '请求本人确认';
-      const answer =
-        params.pausedRawMessage
-          ? `（分身暂停接单期间访客直接发起转交）访客原话：${params.pausedRawMessage}`
-          : session.lastTurnAnswer || '（暂无分身输出）';
+      if (existing) {
+        const upgradingFromFyi = existing.kind === 'fyi' && params.level === 'decision';
+        const nextKind: EscalationKind =
+          existing.kind === 'decision' || params.level === 'decision' ? 'decision' : 'fyi';
+        const nextStatus = nextKind === 'decision' ? 'pending' : 'fyi';
 
-      const brief = await generateOwnerBrief({
-        config,
-        topicLabel,
-        guestName,
-        question,
-        answer,
-        verificationSummary: session.lastVerificationSummary,
-      });
+        const updated = repo.updateEscalationBrief(existing.id, {
+          kind: nextKind,
+          status: nextStatus,
+          brief,
+          taskId: params.taskId,
+          guestCardMessageId: params.guestReplyMessageId,
+        });
+
+        if (updated && updated.ownerBriefMessageId) {
+          await messenger
+            .patchCard(updated.ownerBriefMessageId, buildOwnerBriefCard({ escalation: updated }))
+            .catch((err) => logger.warn('Failed to patch existing owner escalation card', err));
+        }
+
+        // If an earlier FYI escalated to a real decision, ping owner cleanly once
+        if (upgradingFromFyi && updated) {
+          const sent = await messenger.sendCardToOpenId(
+            config.owner.openId,
+            buildOwnerBriefCard({ escalation: updated })
+          );
+          if (sent.messageId) {
+            repo.bindEscalationOwnerMessage(
+              updated.id,
+              sent.chatId ?? repo.getOwnerChatId(),
+              sent.messageId,
+              false
+            );
+          }
+        }
+        return;
+      }
 
       const escalation = repo.createEscalation({
-        sessionId: session.id,
-        taskId: params.taskId ?? null,
-        guestOpenId: session.guestOpenId,
-        guestName,
-        guestChatId: session.chatId,
-        guestCardMessageId: params.guestCardMessageId,
-        repo: session.activeRepo,
-        prNumber: session.activePrNumber,
-        prUrl: session.activePrUrl,
-        prTitle: session.activePrTitle,
+        sessionId: params.session.id,
+        taskId: params.taskId,
+        kind: params.level,
+        guestOpenId: params.session.guestOpenId,
+        guestName: params.guestName,
+        guestChatId: params.session.chatId,
+        guestCardMessageId: params.guestReplyMessageId,
+        repo: targetRepo,
+        prNumber: targetPrNumber,
+        prUrl: targetPrUrl,
+        prTitle: targetPrTitle,
         brief,
       });
 
@@ -565,31 +887,149 @@ export class GuestController {
       if (sent.messageId) {
         repo.bindEscalationOwnerMessage(escalation.id, ownerChatId, sent.messageId, true);
       }
+    } catch (err) {
+      logger.error('Failed to deliver autonomous escalation to owner', err);
+    }
+  }
 
-      // Update guest card button state to "已转交本人确认" if triggered from a completed task card
-      if (params.taskId) {
-        const task = repo.getTaskById(params.taskId);
-        if (task && task.status === 'completed') {
-          const updatedGuestCard = buildGuestTaskCard({
-            botName: config.feishu.botName,
-            ownerName: config.owner.name,
-            sessionId: session.id,
-            taskId: task.id,
-            phase: 'completed',
-            repoLabel: session.activeRepo,
-            prNumber: session.activePrNumber,
-            prUrl: session.activePrUrl,
-            checkedOutSha: session.lastReviewedSha,
-            answerMarkdown: task.resultText || session.lastTurnAnswer || '',
-            escalated: true,
-          });
-          await messenger.patchCard(params.guestCardMessageId, updatedGuestCard);
+  private async executeGitHubReviewSync(
+    prepared: PreparedGitHubReviewSync
+  ): Promise<GitHubReviewSyncResult> {
+    if (!isRepoAllowed(this.deps.config, prepared.repo)) {
+      return {
+        state: 'skipped',
+        inlineCommentCount: 0,
+        resolvedThreadCount: 0,
+        repliedThreadCount: 0,
+        demotedCount: prepared.demotedFindingsCount,
+        message: `仓库 ${prepared.repo} 不在 allowedRepos 白名单内`,
+      };
+    }
+
+    const github = this.deps.github;
+    if (typeof github.submitPullRequestReview !== 'function') {
+      return {
+        state: 'skipped',
+        inlineCommentCount: 0,
+        resolvedThreadCount: 0,
+        repliedThreadCount: 0,
+        demotedCount: prepared.demotedFindingsCount,
+        message: '当前 GitHub 客户端未启用 Review 写入能力',
+      };
+    }
+
+    let resolvedThreadCount = 0;
+    let repliedThreadCount = 0;
+
+    // 1. Reply & resolve confirmed-fixed peer-bot inline review threads
+    for (const rt of prepared.resolvedThreads) {
+      try {
+        if (typeof github.replyToReviewThread === 'function') {
+          const replyBody = `✅ 已在 commit \`${prepared.headSha.slice(0, 7)}\` 中复查确认修复：${rt.resolutionNote}`;
+          await github.replyToReviewThread(rt.threadId, replyBody);
+        }
+        if (typeof github.resolveReviewThread === 'function') {
+          await github.resolveReviewThread(rt.threadId);
+          resolvedThreadCount++;
+        }
+      } catch (err) {
+        logger.warn(`Auto-resolve review thread ${rt.threadId} failed`, err);
+      }
+    }
+
+    // 2. Post follow-up replies on still-open peer-bot threads instead of creating duplicates
+    for (const tr of prepared.threadReplies) {
+      try {
+        if (typeof github.replyToReviewThread === 'function') {
+          await github.replyToReviewThread(tr.threadId, tr.body);
+          repliedThreadCount++;
+        }
+      } catch (err) {
+        logger.warn(`Reply to review thread ${tr.threadId} failed`, err);
+      }
+    }
+
+    // 3. Submit PR Review with resolvable inline diff comments
+    try {
+      const submitted = await github.submitPullRequestReview({
+        repo: prepared.repo,
+        prNumber: prepared.prNumber,
+        commitId: prepared.headSha,
+        event: prepared.event,
+        body: prepared.summaryBody,
+        comments: prepared.inlineComments,
+      });
+
+      return {
+        state: 'synced',
+        reviewId: submitted.reviewId,
+        reviewUrl: submitted.htmlUrl,
+        event: submitted.event,
+        downgradedFromRequestChanges: submitted.downgradedFromRequestChanges,
+        inlineCommentCount: submitted.postedInlineCount,
+        resolvedThreadCount,
+        repliedThreadCount,
+        demotedCount: prepared.demotedFindingsCount + submitted.demotedToBodyCount,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        `Submit GitHub PR review failed for ${prepared.repo}#${prepared.prNumber}: ${errMsg}`
+      );
+      return {
+        state: 'failed',
+        event: prepared.event,
+        inlineCommentCount: 0,
+        resolvedThreadCount,
+        repliedThreadCount,
+        demotedCount: prepared.demotedFindingsCount,
+        message: errMsg.slice(0, 220),
+      };
+    }
+  }
+
+  async handleSyncGitHubReview(params: {
+    taskId: string;
+    cardMessageId: string;
+  }): Promise<void> {
+    if (this.syncingTasks.has(params.taskId)) return;
+    this.syncingTasks.add(params.taskId);
+
+    try {
+      const { repo, messenger } = this.deps;
+      const task = repo.getTaskById(params.taskId);
+      if (!task || !task.githubReviewPayload) return;
+
+      if (task.githubReviewResult) {
+        try {
+          const prev = JSON.parse(task.githubReviewResult) as GitHubReviewSyncResult;
+          if (prev.state === 'synced') return;
+        } catch {
+          // ignore malformed prior state and retry
         }
       }
+
+      const session = repo.getSessionById(task.sessionId);
+      if (!session) return;
+
+      const prepared = JSON.parse(task.githubReviewPayload) as PreparedGitHubReviewSync;
+      const syncResult = await this.executeGitHubReviewSync(prepared);
+
+      repo.updateTask(task.id, {
+        githubReviewResult: JSON.stringify(syncResult),
+      });
+
+      const updatedCard = buildManualGitHubReviewSyncCard({
+        taskId: task.id,
+        sessionId: session.id,
+        answerMarkdown: task.resultText || session.lastTurnAnswer || '',
+        sync: syncResult,
+      });
+      await messenger.patchCard(params.cardMessageId, updatedCard);
     } catch (err) {
-      logger.error('Failed to escalate session to owner', err);
+      logger.error('Failed to sync GitHub PR review from card action', err);
     } finally {
-      this.escalatingCards.delete(params.guestCardMessageId);
+      this.syncingTasks.delete(params.taskId);
     }
   }
 }

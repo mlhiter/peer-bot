@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { PeerBotConfig } from '../config.js';
 import { buildSanitizedGuestEnv } from '../sandbox/env.js';
@@ -46,6 +47,9 @@ export class AgyRunner implements AgentRunner {
       ...(isExternallySandboxed ? [] : ['--sandbox']),
       '--add-dir',
       this.config.paths.brainDir,
+      ...(this.config.activity.enabled && fs.existsSync(this.config.paths.activityDir)
+        ? ['--add-dir', this.config.paths.activityDir]
+        : []),
       '--output-format',
       'stream-json',
     ];

@@ -66,6 +66,10 @@ export class GentleReminderScheduler {
 
       const pendingList = repo.listPendingEscalations();
       for (const esc of pendingList) {
+        // Never nag owner for FYI-only notifications
+        if (esc.kind === 'fyi') {
+          continue;
+        }
         // 1. Always check live PR status for overdue items so merged/closed PRs auto-resolve silently
         const anchorTime = esc.lastRemindedAt ?? esc.createdAt;
         if (nowMs - anchorTime < thresholdMs) {

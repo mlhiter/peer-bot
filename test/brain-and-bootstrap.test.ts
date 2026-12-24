@@ -30,7 +30,7 @@ describe('BrainStore Git Versioning & Revert', () => {
     const store = new BrainStore(brainDir, templatesDir);
 
     const initial = store.readSnapshot();
-    expect(initial.files['SOUL.md']).toContain('分身');
+    expect(initial.files['SOUL.md']).toContain('沟通风格');
     expect(fs.existsSync(path.join(brainDir, '.git'))).toBe(true);
 
     const res1 = store.appendRule({

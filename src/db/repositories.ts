@@ -38,12 +38,15 @@ export interface TaskRecord {
   status: TaskStatus;
   resultText: string | null;
   errorText: string | null;
+  githubReviewPayload: string | null;
+  githubReviewResult: string | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
 }
 
-export type EscalationStatus = 'pending' | 'replied' | 'merged_or_closed' | 'dismissed';
+export type EscalationKind = 'decision' | 'fyi';
+export type EscalationStatus = 'pending' | 'fyi' | 'replied' | 'merged_or_closed' | 'dismissed';
 
 export interface OwnerBriefPayload {
   headline: string;
@@ -57,6 +60,7 @@ export interface EscalationRecord {
   id: string;
   sessionId: string;
   taskId: string | null;
+  kind: EscalationKind;
   guestOpenId: string;
   guestName: string | null;
   guestChatId: string;
@@ -142,6 +146,10 @@ function mapTaskRow(row: Record<string, unknown>): TaskRecord {
     status: row.status as TaskStatus,
     resultText: row.result_text != null ? String(row.result_text) : null,
     errorText: row.error_text != null ? String(row.error_text) : null,
+    githubReviewPayload:
+      row.github_review_payload != null ? String(row.github_review_payload) : null,
+    githubReviewResult:
+      row.github_review_result != null ? String(row.github_review_result) : null,
     createdAt: Number(row.created_at),
     startedAt: row.started_at != null ? Number(row.started_at) : null,
     finishedAt: row.finished_at != null ? Number(row.finished_at) : null,
@@ -164,10 +172,12 @@ function mapEscalationRow(row: Record<string, unknown>): EscalationRecord {
   } catch {
     // keep default fallback
   }
+  const kind: EscalationKind = row.kind === 'fyi' ? 'fyi' : 'decision';
   return {
     id: String(row.id),
     sessionId: String(row.session_id),
     taskId: row.task_id != null ? String(row.task_id) : null,
+    kind,
     guestOpenId: String(row.guest_open_id),
     guestName: row.guest_name != null ? String(row.guest_name) : null,
     guestChatId: String(row.guest_chat_id),
@@ -458,6 +468,8 @@ export class PeerBotRepository {
       status: TaskStatus;
       resultText: string | null;
       errorText: string | null;
+      githubReviewPayload: string | null;
+      githubReviewResult: string | null;
       startedAt: number | null;
       finishedAt: number | null;
     }>
@@ -469,6 +481,8 @@ export class PeerBotRepository {
       status: 'status',
       resultText: 'result_text',
       errorText: 'error_text',
+      githubReviewPayload: 'github_review_payload',
+      githubReviewResult: 'github_review_result',
       startedAt: 'started_at',
       finishedAt: 'finished_at',
     };
@@ -487,6 +501,7 @@ export class PeerBotRepository {
   createEscalation(params: {
     sessionId: string;
     taskId?: string | null;
+    kind?: EscalationKind;
     guestOpenId: string;
     guestName?: string | null;
     guestChatId: string;
@@ -501,18 +516,21 @@ export class PeerBotRepository {
   }): EscalationRecord {
     const id = crypto.randomUUID();
     const now = Date.now();
+    const kind: EscalationKind = params.kind ?? 'decision';
+    const initialStatus: EscalationStatus = kind === 'fyi' ? 'fyi' : 'pending';
     this.db
       .prepare(`
         INSERT INTO escalations (
-          id, session_id, task_id, guest_open_id, guest_name,
+          id, session_id, task_id, kind, guest_open_id, guest_name,
           guest_chat_id, guest_card_message_id, owner_chat_id, owner_brief_message_id,
           repo, pr_number, pr_url, pr_title, brief_json, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
         params.sessionId,
         params.taskId ?? null,
+        kind,
         params.guestOpenId,
         params.guestName ?? null,
         params.guestChatId,
@@ -524,9 +542,69 @@ export class PeerBotRepository {
         params.prUrl ?? null,
         params.prTitle ?? null,
         JSON.stringify(params.brief),
+        initialStatus,
         now
       );
     return this.getEscalationById(id)!;
+  }
+
+  findActiveEscalationForPr(repo: string, prNumber: number): EscalationRecord | null {
+    const row = this.db
+      .prepare(`
+        SELECT * FROM escalations
+        WHERE LOWER(repo) = LOWER(?) AND pr_number = ? AND status IN ('pending', 'fyi')
+        ORDER BY created_at DESC
+        LIMIT 1
+      `)
+      .get(repo, prNumber) as Record<string, unknown> | undefined;
+    return row ? mapEscalationRow(row) : null;
+  }
+
+  findActiveEscalationForSession(sessionId: string): EscalationRecord | null {
+    const row = this.db
+      .prepare(`
+        SELECT * FROM escalations
+        WHERE session_id = ? AND status IN ('pending', 'fyi')
+        ORDER BY created_at DESC
+        LIMIT 1
+      `)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? mapEscalationRow(row) : null;
+  }
+
+  updateEscalationBrief(
+    id: string,
+    patch: {
+      kind?: EscalationKind;
+      status?: EscalationStatus;
+      brief: OwnerBriefPayload;
+      taskId?: string | null;
+      guestCardMessageId?: string | null;
+    }
+  ): EscalationRecord | null {
+    const existing = this.getEscalationById(id);
+    if (!existing) return null;
+    const nextKind = patch.kind ?? existing.kind;
+    const nextStatus = patch.status ?? existing.status;
+    this.db
+      .prepare(`
+        UPDATE escalations
+        SET kind = ?,
+            status = ?,
+            brief_json = ?,
+            task_id = COALESCE(?, task_id),
+            guest_card_message_id = COALESCE(?, guest_card_message_id)
+        WHERE id = ?
+      `)
+      .run(
+        nextKind,
+        nextStatus,
+        JSON.stringify(patch.brief),
+        patch.taskId ?? null,
+        patch.guestCardMessageId ?? null,
+        id
+      );
+    return this.getEscalationById(id);
   }
 
   getEscalationById(id: string): EscalationRecord | null {

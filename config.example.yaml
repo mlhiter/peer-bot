@@ -48,3 +48,40 @@ reminder:
   activeHoursStart: 10
   activeHoursEnd: 20
   weekdaysOnly: true
+
+activity:
+  # 是否由宿主定期生成脱敏后的「当前工作与 Agent 活跃摘要」（只读挂给分身，不暴露对话细节与未提交代码）
+  enabled: true
+  # 后台刷新间隔（分钟），同时作为 GitHub Open PR 查询缓存周期
+  refreshIntervalMinutes: 5
+  # 仅统计最近多少小时内活跃的本地 Agent 会话与开发分支
+  lookbackHours: 24
+  # 隐私保护：为 true 且配置了 repos.allowedRepos 时，仅展示白名单仓库内的任务与 PR，自动隐藏私有/个人项目
+  onlyAllowedRepos: true
+  # 是否包含主人名下处于 Open/Draft 状态的 GitHub PR（同样受 onlyAllowedRepos 过滤）
+  includeOpenPrs: true
+  # 宿主扫描本地活跃 Git 工作树的根目录（仅读取 remote 与分支名，绝不读取文件内容或 diff）
+  workspaceRoots:
+    - "~/conductor/workspaces"
+  # 额外强制隐藏的项目/仓库/分支关键字（命中即不出现在脱敏摘要中）
+  excludeProjects: []
+
+githubReview:
+  # 同步模式: auto（Review/增量复查后自动同步到 GitHub PR）| manual（飞书卡片点按钮手动同步）| off（仅飞书回复）
+  mode: "auto"
+  # 增量复查确认修复后，是否自动回复并 Resolve 此前分身发出的未解决 inline review threads
+  autoResolveThreads: true
+  # 发现 [Blocker / 红线] 阻塞项时提交 REQUEST_CHANGES，否则提交 COMMENT（本人 PR 会自动降级为 COMMENT）
+  requestChangesOnBlocker: true
+
+escalation:
+  # 自主上升策略: smart（需拍板 + 重要知会 FYI）| decision_only（仅需拍板/阻塞/同事明确转告）| off（关闭）
+  mode: "smart"
+
+session:
+  # 同事长时间未对话后再发无关新消息时自动切到干净上下文（小时）；发新 PR 链接也会自动切换
+  idleResetHours: 6
+
+brain:
+  # 主人引用回复拍板后，后台是否自动提炼可复用工程规则静默写入 brain/*.md（过滤一次性口语）
+  autoLearn: true

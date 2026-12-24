@@ -166,6 +166,92 @@ export class FeishuGateway implements FeishuMessenger {
     return res.data?.message_id ?? '';
   }
 
+  async sendPostToChat(
+    chatId: string,
+    markdown: string,
+    replyToMessageId?: string
+  ): Promise<string> {
+    const content = JSON.stringify({
+      zh_cn: {
+        content: [[{ tag: 'md', text: markdown }]],
+      },
+    });
+
+    try {
+      if (replyToMessageId) {
+        const res = await this.client.im.v1.message.reply({
+          path: { message_id: replyToMessageId },
+          data: {
+            msg_type: 'post',
+            content,
+          },
+        });
+        return res.data?.message_id ?? '';
+      }
+
+      const res = await this.client.im.v1.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'post',
+          content,
+        },
+      });
+      return res.data?.message_id ?? '';
+    } catch (err) {
+      logger.warn('sendPostToChat failed, falling back to plain text message', err);
+      return this.sendTextToChat(chatId, markdown, replyToMessageId);
+    }
+  }
+
+  async sendTextToOpenId(
+    openId: string,
+    text: string
+  ): Promise<{ messageId: string; chatId: string | null }> {
+    const res = await this.client.im.v1.message.create({
+      params: { receive_id_type: 'open_id' },
+      data: {
+        receive_id: openId,
+        msg_type: 'text',
+        content: JSON.stringify({ text }),
+      },
+    });
+    return {
+      messageId: res.data?.message_id ?? '',
+      chatId: res.data?.chat_id ?? null,
+    };
+  }
+
+  async addReaction(messageId: string, emojiType: string): Promise<string | null> {
+    if (!messageId) return null;
+    try {
+      const res = await this.client.im.v1.messageReaction.create({
+        path: { message_id: messageId },
+        data: {
+          reaction_type: { emoji_type: emojiType },
+        },
+      });
+      return res.data?.reaction_id ?? null;
+    } catch (err) {
+      logger.debug(`addReaction(${emojiType}) skipped for ${messageId}`, err);
+      return null;
+    }
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    if (!messageId || !reactionId) return;
+    try {
+      await this.client.im.v1.messageReaction.delete({
+        path: {
+          message_id: messageId,
+          reaction_id: reactionId,
+        },
+      });
+    } catch (err) {
+      logger.debug(`removeReaction skipped for ${messageId}`, err);
+    }
+  }
+
   async resolveUserName(openId: string): Promise<string | null> {
     if (!openId) return null;
     const cached = this.userNameCache.get(openId);

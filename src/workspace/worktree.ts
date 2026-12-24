@@ -203,6 +203,25 @@ export class WorktreeManager {
         ? '（无提交记录）'
         : pr.commits.map((c) => `- \`${c.oid.slice(0, 7)}\` ${c.messageHeadline}`).join('\n');
 
+    const openPeerBotThreads = (pr.reviewThreads ?? []).filter(
+      (t) => !t.isResolved && t.isPeerBot
+    );
+    const openThreadsMd =
+      openPeerBotThreads.length === 0
+        ? '（无未解决的分身历史 Inline Review Threads）'
+        : openPeerBotThreads
+            .map((t) => {
+              const lineStr = t.line ?? t.originalLine;
+              const loc = `${t.path}${lineStr ? `:${lineStr}` : ''} (${t.diffSide}${t.isOutdated ? ', outdated' : ''})`;
+              const snippet = t.firstCommentBody
+                .replace(/<!--[\s\S]*?-->/g, '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 220);
+              return `- \`threadId=${t.id}\` | \`${loc}\`: ${snippet}`;
+            })
+            .join('\n');
+
     const contextMarkdown = [
       `# PR #${pr.number}: ${pr.title}`,
       `- 仓库: \`${pr.repo}\``,
@@ -222,6 +241,9 @@ export class WorktreeManager {
       '',
       '## 已有讨论与评审意见',
       reviewCommentsMd,
+      '',
+      '## 未解决的分身 Inline Review Threads',
+      openThreadsMd,
       '',
     ].join('\n');
     fs.writeFileSync(contextMdPath, contextMarkdown, 'utf8');

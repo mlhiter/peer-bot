@@ -59,6 +59,8 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
       status TEXT NOT NULL,
       result_text TEXT,
       error_text TEXT,
+      github_review_payload TEXT,
+      github_review_result TEXT,
       created_at INTEGER NOT NULL,
       started_at INTEGER,
       finished_at INTEGER,
@@ -72,6 +74,7 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
       id TEXT PRIMARY KEY,
       session_id TEXT NOT NULL,
       task_id TEXT,
+      kind TEXT NOT NULL DEFAULT 'decision',
       guest_open_id TEXT NOT NULL,
       guest_name TEXT,
       guest_chat_id TEXT NOT NULL,
@@ -115,5 +118,28 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
       created_at INTEGER NOT NULL
     );
   `);
+
+  // Idempotent column migrations for existing SQLite databases
+  const taskColumns = new Set(
+    (
+      db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name?: string }>
+    ).map((c) => String(c.name ?? ''))
+  );
+  if (!taskColumns.has('github_review_payload')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN github_review_payload TEXT`);
+  }
+  if (!taskColumns.has('github_review_result')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN github_review_result TEXT`);
+  }
+
+  const escalationColumns = new Set(
+    (
+      db.prepare(`PRAGMA table_info(escalations)`).all() as Array<{ name?: string }>
+    ).map((c) => String(c.name ?? ''))
+  );
+  if (!escalationColumns.has('kind')) {
+    db.exec(`ALTER TABLE escalations ADD COLUMN kind TEXT NOT NULL DEFAULT 'decision'`);
+  }
+
   return db;
 }

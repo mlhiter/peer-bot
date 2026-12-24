@@ -8,22 +8,24 @@
 
 ## 核心特性
 
-1. **开放式会话（拒绝死板单一流水线）**
-   - 同事在飞书私聊里既可以直接丢 GitHub PR 链接触发**独立 `git worktree` 本地验证 + Code Review**，也可以在同一会话中自由询问代码设计、历史背景与踩坑经验。
-   - 底层复用本机 `codex` / `agy`（Antigravity CLI）的会话续聊能力；当同事修改代码 Push 新提交后，直接说“改好了再看下”或点击卡片 **「🔄 增量复查最新 Push」**，自动提取 `old_sha..new_sha` 增量 diff 在原会话续聊复查。
-2. **一 Bot 两视角（按 `sender_open_id` 严格分流）**
-   - **访客模式**：多轮私聊续聊、1Hz 节流实时更新执行进度卡片、完成后一键 **「🙋 转给本人确认」**。
+1. **纯同事聊天体验（零按钮、零 Agent 腔）**
+   - 同事在飞书私聊里直接丢 GitHub PR 链接或问代码问题，收到后仅贴轻量表情回应，分析完以**普通飞书聊天气泡**简洁直给结论（无工单大卡片、无操作按钮、不暴露“会话/沙箱/Brain”等内部概念）。
+   - **GitHub PR Inline Review 自动同步与 Auto-Resolve**：宿主机在 Review 完成后自动通过 GitHub PR Review API 发布可 Resolve 的行级 Inline Review Comments（发现红线阻塞项时提交 `REQUEST_CHANGES`，本人 PR 自动降级为 `COMMENT`；超出 diff hunk 的说明自动并入总评，避免 422 失败）。
+   - 上下文全自动管理：丢新 PR 链接或长时间闲置聊新话题自动切换干净上下文；当同事修改代码 Push 新提交后，直接说“改好了再看下”，自动提取 `old_sha..new_sha` 增量 diff 复查，并自动回复 + 调用 GraphQL `resolveReviewThread` 关闭已修复的分身旧 thread。
+2. **自主上升 + 静默演进（按 `sender_open_id` 严格分流）**
+   - **访客模式**：像真人同事一样自然对话，无需点击“转给本人”或“新建会话”按钮。遇到解决不了的问题、踩红线、高风险改动、同事明确要求转告，或值得主人知晓一眼的重要变更时，分身**主动上升发消息给主人**，并顺嘴自然告知同事。
    - **主人模式**：
-     - 接收 **30 秒看完的终态简报卡**（含风险分级、核心结论、实际本地验证命令与待拍板点）；
-     - 直接在飞书中 **「引用回复」** 简报卡（或提醒卡），拍板意见自动回流给发起同事并同步写入分身上下文；
-     - 卡片按钮 **一键将可复用判断沉淀进 `brain/*.md`**（底层自动本地 Git 提交，支持卡片一键 `git revert` 撤销）；
-     - 支持 `/pause [原因]`、`/resume`、`/status`、`/learn <规则>` 控制本机接单；
-     - 内置**超时温和提醒**：工作日活跃时段自动巡检待拍板简报，**提醒前先调 `gh pr view` 实时校验，自动静默跳过已合并（`MERGED`）或已关闭（`CLOSED`）的 PR**，替发起同事消除催合负担。
+     - 平时零打扰；仅在分身自主上升时接收精简汇报（严格区分「📌 需拍板（进入温和提醒）」与「💬 仅知会 FYI（不催办）」，同 PR 自动去重更新）；
+     - 直接在飞书中 **「引用回复」** 上升/知会/提醒消息，拍板意见以自然口吻自动转告给发起同事并同步写入上下文；
+     - **后台静默沉淀 `brain/*.md`**：引用回复后自动过滤一次性口语（如“LGTM / 先合吧”），仅将可复用工程规则静默提炼写入 `brain/*.md` 并本地 Git 提交；
+     - 支持 `/pause [原因]`（暂停期间同事消息自动转交）、`/resume`、`/status`、`/activity`、`/note <说明>`、`/learn <规则>`；
+     - 内置**超时温和提醒**：工作日活跃时段自动巡检待拍板事项（跳过 FYI 知会），**提醒前先调 `gh pr view` 实时校验，自动静默跳过已合并（`MERGED`）或已关闭（`CLOSED`）的 PR**。
 3. **四层隐私硬隔离 + 18GB Mac 资源护栏**
-   - **宿主与沙箱凭据分离**：宿主代为执行 `gh` PR 查询与 `git fetch`，访客沙箱子进程**零 `GH_TOKEN` / `FEISHU_APP_SECRET` / `SSH_AUTH_SOCK` / `KUBECONFIG` 注入**，从根源杜绝远端写操作。
+   - **宿主与沙箱凭据分离**：宿主机代为执行 `gh` PR 查询、白名单仓库 Inline Review 同步与 `git fetch`，访客沙箱子进程**零 `GH_TOKEN` / `FEISHU_APP_SECRET` / `SSH_AUTH_SOCK` / `KUBECONFIG` 注入**，Agent 本身绝无直接操作远端凭据的能力。
    - **工作区物理隔离**：访客任务仅在 `~/.peer-bot/workspaces/<repo>/<session-id>` 独立临时 `git worktree` 中执行，绝不触碰主人正在开发的任何工作目录。
    - **独立 `sandbox-home` + 禁用共享 Daemon**：强制附加 `codex --no-daemon` / `agy --no-server --disable-slash-commands`，防止子进程通过本机后台 Daemon 逃逸沙箱，彻底隔离主人的个人聊天历史与全局配置。
-   - **macOS `sandbox-exec` (Seatbelt) 围栏**：默认封锁整个 `/Users/<owner>`（含 `~/.ssh`、`~/.kube`、`~/.npmrc` 等），仅只读挂载 `~/.peer-bot/brain/*.md` 与必要工具链二进制，仅读写开放当前会话 `worktree` 与 `sandbox-home`。
+   - **macOS `sandbox-exec` (Seatbelt) 围栏**：默认封锁整个 `/Users/<owner>`（含 `~/.ssh`、`~/.kube`、`~/.npmrc` 等），仅只读挂载 `~/.peer-bot/brain/*.md`、脱敏工作摘要 `~/.peer-bot/activity/CURRENT_WORK.md` 与必要工具链二进制，仅读写开放当前会话 `worktree` 与 `sandbox-home`。
+   - **脱敏在忙状态摘要（可选，默认仅暴露白名单仓库）**：宿主定期只读聚合本机 AGY / Codex / Claude 活跃任务标题、开发分支及名下 Open PR，剥离路径/密钥/对话内容与非白名单私有项目后生成只读快照，让同事可直接问“你现在在忙什么 / Agent 在跑什么”而绝不触碰私人工作区。
    - **资源护栏**：全局串行队列（`concurrency = 1`）+ 总超时/空闲看门狗 + 进程组级强杀回收 + 子进程内存/并发线程限制（`NODE_OPTIONS`、`DSH_GATE_CONCURRENCY=1`、`DSH_OXLINT_THREADS=2`）。
 4. **冷启动脚本（`pnpm brain:bootstrap`）**
    - 自动通过 GitHub GraphQL 拉取主人历史发表的 PR Review 评论，过滤低信息量短评后语义聚类生成初版 `~/.peer-bot/brain/{SOUL,REDLINES,PREFS,LESSONS}.md`。
@@ -84,18 +86,17 @@ pnpm dev
 
 ## 常用飞书私聊指令
 
-### 访客私聊指令
-- 直接发 **GitHub PR 链接**（可附带具体关注点）：自动拉取独立 `git worktree` 进行审查与本地验证
-- 直接发 **技术/代码问题**：开放式多轮对话（提及白名单仓库时自动挂载只读代码上下文）
-- `/new`：开启全新话题上下文
-- `/help`：查看使用说明
+### 访客私聊
+- 直接发 **GitHub PR 链接**或**技术/代码问题**即可像正常同事一样聊天；Push 新提交后直接说“改好了再看下”自动增量复查；需要本人确认时直接说“帮我跟 XXX 说一声”或由分身自主上升同步。
 
 ### 主人私聊指令
-- **直接引用回复简报卡 / 提醒卡**：自动将你的拍板意见回流给发起同事，并弹出「一键沉淀到 Brain」按钮
-- `/pause [原因]`：暂停本机分身自动接单
-- `/resume`：恢复本机分身自动接单
-- `/status`：查看当前队列、沙箱、待拍板单据与白名单仓库状态
-- `/learn <规则或踩坑经验>`：随时将一条经验提炼写入 `~/.peer-bot/brain/*.md`
+- **直接引用回复上升/知会/提醒消息**：意见自动以自然口吻转告给发起同事，并后台自动判断是否沉淀至 `brain/*.md`
+- `/pause [原因]`：暂停本机自动接单（暂停期间同事消息自动转交给你）
+- `/resume`：恢复本机自动接单
+- `/status`：查看队列、自主上升策略、待拍板事项、在忙摘要与白名单仓库状态
+- `/activity`：立即刷新并预览同事可见的脱敏工作摘要原文
+- `/note <状态说明>`：设置置顶的在忙状态说明（清空发 `/note clear`）
+- `/learn <规则或踩坑经验>`：手动将一条经验提炼写入 `~/.peer-bot/brain/*.md`
 
 ---
 
