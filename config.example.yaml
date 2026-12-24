@@ -1,0 +1,50 @@
+# ==============================================================================
+# peer-bot 结构化配置示例 (默认读取路径: ~/.peer-bot/config.yaml)
+# 优先级: 环境变量 (.env) > config.yaml > 内置默认值
+# ==============================================================================
+
+feishu:
+  # 建议敏感凭据放在 .env 中；此处亦支持配置
+  appId: ""
+  appSecret: ""
+  domain: "feishu" # feishu | lark
+  botName: "技术分身"
+
+owner:
+  openId: "" # 例如 ou_xxxxxxxxxxxxxxxx
+  name: "主人"
+  githubLogin: ""
+
+agent:
+  defaultEngine: "agy" # agy | codex
+  model: ""
+  taskTimeoutMs: 600000
+  idleTimeoutMs: 300000
+
+repos:
+  # 允许分身自动拉取代码与建立临时 git worktree 的仓库白名单（支持 owner/repo 或 org/*）
+  allowedRepos:
+    - "labring/*"
+  # 临时 git worktree 超过该闲置小时数后自动清理
+  worktreeTtlHours: 48
+  # 按仓库定制别名（方便纯问答时自动挂载对应仓库只读代码）与轻量本地验证建议命令
+  repoHints:
+    "labring/sealos":
+      aliases: ["sealos"]
+      verifyCommands:
+        - "git status -sb"
+      notes: "多模块仓库，验证时仅针对变更子目录执行单包检查，禁止跑全仓并发构建。"
+
+sandbox:
+  enabled: true
+  maxOldSpaceSizeMb: 4096
+  extraReadOnlyPaths: []
+
+reminder:
+  enabled: true
+  afterMinutes: 120
+  checkIntervalMinutes: 15
+  maxReminders: 2
+  activeHoursStart: 10
+  activeHoursEnd: 20
+  weekdaysOnly: true

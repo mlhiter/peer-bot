@@ -1,0 +1,39 @@
+{
+  "name": "peer-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open personal avatar Feishu bot running locally on macOS with hard sandbox isolation",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "node --no-warnings=ExperimentalWarning --import tsx src/index.ts",
+    "start": "node --no-warnings=ExperimentalWarning dist/src/index.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "NODE_OPTIONS='--no-warnings=ExperimentalWarning' vitest run",
+    "doctor": "node --no-warnings=ExperimentalWarning --import tsx scripts/doctor.ts",
+    "healthcheck": "node --no-warnings=ExperimentalWarning --import tsx scripts/doctor.ts",
+    "brain:bootstrap": "node --no-warnings=ExperimentalWarning --import tsx scripts/bootstrap-brain.ts",
+    "feishu:register": "node --no-warnings=ExperimentalWarning --import tsx scripts/register-feishu-app.ts",
+    "service:install": "pnpm build && node --no-warnings=ExperimentalWarning --import tsx scripts/service.ts install",
+    "service:restart": "pnpm build && node --no-warnings=ExperimentalWarning --import tsx scripts/service.ts restart",
+    "service:stop": "node --no-warnings=ExperimentalWarning --import tsx scripts/service.ts stop",
+    "service:status": "node --no-warnings=ExperimentalWarning --import tsx scripts/service.ts status",
+    "init": "node --no-warnings=ExperimentalWarning --import tsx scripts/init.ts",
+    "onboard": "node --no-warnings=ExperimentalWarning --import tsx scripts/init.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "dotenv": "^16.5.0",
+    "yaml": "^2.8.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.0"
+  }
+}
