@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">peer-bot app icon</title>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="#F2F7F7"/>
+  <g transform="translate(87.04, 87.04) scale(1.32)">
+    <g id="symbol">
+    <path fill="#0D6E6E" d="M 32 28 H 124 A 46 46 0 0 1 170 74 V 82 H 132 A 64 64 0 0 0 68 146 V 156 A 46 46 0 0 1 22 110 V 38 A 10 10 0 0 1 32 28 Z"/>
+    <path fill="#F06449" fill-rule="evenodd" d="M 132.0 100.0 H 188.0 A 46.0 46.0 0 0 1 234.0 146.0 V 218.0 A 10.0 10.0 0 0 1 224.0 228.0 H 132.0 A 46.0 46.0 0 0 1 86.0 182.0 V 146.0 A 46.0 46.0 0 0 1 132.0 100.0 Z M 132.0 131.0 H 188.0 A 15.0 15.0 0 0 1 203.0 146.0 V 192.0 A 5.0 5.0 0 0 1 198.0 197.0 H 132.0 A 15.0 15.0 0 0 1 117.0 182.0 V 146.0 A 15.0 15.0 0 0 1 132.0 131.0 Z"/>
+  </g>
+  </g>
+</svg>

@@ -1,4 +1,5 @@
 import { createAgentRunner } from './agents/index.js';
+import { OwnerActivityTracker } from './activity/tracker.js';
 import { BrainStore } from './brain/store.js';
 import { loadConfig } from './config.js';
 import { GuestController } from './core/guest-handler.js';
@@ -45,6 +46,11 @@ async function main(): Promise<void> {
   const worktrees = new WorktreeManager(config);
   const queue = new SerialTaskQueue();
   const gateway = new FeishuGateway(config);
+  const activityTracker = new OwnerActivityTracker({
+    config,
+    repo,
+    github,
+  });
 
   const guestController = new GuestController({
     config,
@@ -54,6 +60,7 @@ async function main(): Promise<void> {
     queue,
     github,
     worktrees,
+    activityTracker,
     runnerFactory: (engine) => createAgentRunner(config, engine),
   });
 
@@ -64,6 +71,7 @@ async function main(): Promise<void> {
     messenger: gateway,
     queue,
     guestController,
+    activityTracker,
   });
 
   const router = new PeerBotRouter({
@@ -103,6 +111,10 @@ async function main(): Promise<void> {
     dataDir: config.paths.dataDir,
     engine: config.agent.defaultEngine,
     sandboxEnabled: config.sandbox.enabled,
+    activityEnabled: config.activity.enabled,
+    githubReviewMode: config.githubReview.mode,
+    escalationMode: config.escalation.mode,
+    autoLearnBrain: config.brain.autoLearn,
     codexAuthSynced: sandboxStatus.codexAuthSynced,
     agyAuthSynced: sandboxStatus.agyAuthSynced,
     ownerBound: Boolean(config.owner.openId),
@@ -115,6 +127,7 @@ async function main(): Promise<void> {
     );
   }
 
+  activityTracker.start();
   await gateway.start({
     onMessage: (evt) => router.handleMessage(evt),
     onCardAction: (evt) => router.handleCardAction(evt),
@@ -123,6 +136,7 @@ async function main(): Promise<void> {
 
   const shutdown = (sig: string) => {
     logger.info(`收到 ${sig}，正在关闭飞书长连接与后台定时器...`);
+    activityTracker.stop();
     reminderScheduler.stop();
     clearInterval(gcInterval);
     gateway.stop();

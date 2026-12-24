@@ -159,6 +159,9 @@ describe('Hard Sandbox Isolation (Env Whitelist + macOS sandbox-exec)', () => {
     fs.mkdirSync(cfg.paths.stateDir, { recursive: true });
     fs.writeFileSync(fakeStateSecret, 'sqlite-secret', 'utf8');
 
+    fs.mkdirSync(cfg.paths.activityDir, { recursive: true });
+    fs.writeFileSync(cfg.paths.activityFile, '# Sanitized Activity\n', 'utf8');
+
     const profile = buildSeatbeltProfile({
       config: cfg,
       workspaceDir: sessionAWorkspace,
@@ -167,6 +170,7 @@ describe('Hard Sandbox Isolation (Env Whitelist + macOS sandbox-exec)', () => {
     ensureSessionScratchDir(cfg, 'session-a');
 
     const soulPath = path.join(cfg.paths.brainDir, 'SOUL.md');
+    const activityPath = cfg.paths.activityFile;
     const siblingFile = path.join(sessionBWorkspace, 'secret-b.txt');
     const ownFile = path.join(sessionAWorkspace, 'verified.txt');
 
@@ -176,6 +180,8 @@ describe('Hard Sandbox Isolation (Env Whitelist + macOS sandbox-exec)', () => {
       `cat ${JSON.stringify(siblingFile)} >/dev/null 2>&1 && echo "SIBLING:LEAK" || echo "SIBLING:BLOCKED"`,
       `cat ${JSON.stringify(soulPath)} >/dev/null 2>&1 && echo "BRAIN_RO:OK" || echo "BRAIN_RO:FAIL"`,
       `(echo "hack" >> ${JSON.stringify(soulPath)}) 2>/dev/null && echo "BRAIN_W:LEAK" || echo "BRAIN_W:BLOCKED"`,
+      `cat ${JSON.stringify(activityPath)} >/dev/null 2>&1 && echo "ACTIVITY_RO:OK" || echo "ACTIVITY_RO:FAIL"`,
+      `(echo "hack" >> ${JSON.stringify(activityPath)}) 2>/dev/null && echo "ACTIVITY_W:LEAK" || echo "ACTIVITY_W:BLOCKED"`,
       `echo "pass" > ${JSON.stringify(ownFile)} && echo "OWN_RW:OK" || echo "OWN_RW:FAIL"`,
     ].join('; ');
 
@@ -193,6 +199,8 @@ describe('Hard Sandbox Isolation (Env Whitelist + macOS sandbox-exec)', () => {
       'SIBLING:BLOCKED',
       'BRAIN_RO:OK',
       'BRAIN_W:BLOCKED',
+      'ACTIVITY_RO:OK',
+      'ACTIVITY_W:BLOCKED',
       'OWN_RW:OK',
     ]);
   });

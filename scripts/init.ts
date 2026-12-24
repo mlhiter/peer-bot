@@ -9,6 +9,7 @@ function main(): void {
   const config = loadConfig();
 
   ensureDir(config.paths.dataDir, 0o700);
+  ensureDir(config.paths.activityDir, 0o700);
   ensureDir(config.paths.stateDir, 0o700);
   ensureDir(config.paths.reposDir, 0o700);
   ensureDir(config.paths.workspacesDir, 0o700);
