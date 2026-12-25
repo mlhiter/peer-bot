@@ -180,6 +180,19 @@ function buildPlistXml(config: PeerBotConfig, runtimeDir: string): {
   return { plistXml, stdoutLog, stderrLog, entryJs };
 }
 
+function waitUntilServiceUnloaded(serviceTarget: string, maxWaitMs = 4000): void {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      execFileSync('/bin/launchctl', ['print', serviceTarget], { stdio: 'ignore' });
+      // Still loaded; brief synchronous wait before re-checking
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    } catch {
+      return;
+    }
+  }
+}
+
 function installOrDeployService(config: PeerBotConfig, plistPath: string, domain: string, serviceTarget: string): void {
   const runtimeDir = syncStandaloneRuntime(config);
   const { plistXml, stdoutLog, stderrLog, entryJs } = buildPlistXml(config, runtimeDir);
@@ -188,11 +201,26 @@ function installOrDeployService(config: PeerBotConfig, plistPath: string, domain
 
   try {
     execFileSync('/bin/launchctl', ['bootout', serviceTarget], { stdio: 'ignore' });
+    waitUntilServiceUnloaded(serviceTarget);
   } catch {
     // not currently loaded
   }
 
-  execFileSync('/bin/launchctl', ['bootstrap', domain, plistPath], { stdio: 'inherit' });
+  let bootstrapped = false;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      execFileSync('/bin/launchctl', ['bootstrap', domain, plistPath], { stdio: 'inherit' });
+      bootstrapped = true;
+      break;
+    } catch (err) {
+      lastErr = err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+    }
+  }
+  if (!bootstrapped) {
+    throw lastErr;
+  }
   execFileSync('/bin/launchctl', ['kickstart', '-k', serviceTarget], { stdio: 'inherit' });
   console.log(`✅ 已独立部署并启动 macOS 常驻服务: ${SERVICE_LABEL}`);
   console.log(`  - 独立运行目录: ${runtimeDir}（不依赖任何 git workspace）`);
