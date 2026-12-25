@@ -66,8 +66,8 @@ export class GentleReminderScheduler {
 
       const pendingList = repo.listPendingEscalations();
       for (const esc of pendingList) {
-        // Never nag owner for FYI-only notifications
-        if (esc.kind === 'fyi') {
+        // Never nag owner for FYI, live receipts, or error logs (only real pending decision/task_assign)
+        if (esc.kind !== 'decision' && esc.kind !== 'task_assign') {
           continue;
         }
         // 1. Always check live PR status for overdue items so merged/closed PRs auto-resolve silently

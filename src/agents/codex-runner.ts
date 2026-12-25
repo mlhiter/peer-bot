@@ -37,6 +37,7 @@ export class CodexRunner implements AgentRunner {
       config: this.config,
       sessionId: input.sessionId,
       extraBinDirs: [path.dirname(codexBin)],
+      githubProxy: input.githubProxy,
     });
 
     const isExternallySandboxed =

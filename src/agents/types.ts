@@ -1,4 +1,5 @@
 import type { AgentEngineName } from '../config.js';
+import type { GitHubProxyConnectionInfo } from '../workspace/github-ro-proxy.js';
 
 export type AgentProgressPhase = 'preparing' | 'thinking' | 'tool' | 'streaming';
 
@@ -14,6 +15,7 @@ export interface AgentTurnInput {
   cwd: string;
   bareRepoDir?: string | null;
   gitWorktreeAdminDir?: string | null;
+  githubProxy?: GitHubProxyConnectionInfo | null;
   prompt: string;
   signal?: AbortSignal;
   onProgress?: (event: AgentProgressEvent) => void;

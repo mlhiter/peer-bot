@@ -5,7 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { isRepoAllowed, type PeerBotConfig } from '../config.js';
 import type { PeerBotRepository } from '../db/repositories.js';
-import type { GitHubHostClient, OwnerOpenPrSummary } from '../workspace/github.js';
+import type {
+  GitHubHostClient,
+  OwnerAssignedIssueSummary,
+  OwnerOpenPrSummary,
+  OwnerRecentMergedPrSummary,
+} from '../workspace/github.js';
 import { ensureDir, safeRealpath } from '../utils/paths.js';
 import { logger } from '../utils/logger.js';
 
@@ -38,13 +43,23 @@ export interface OwnerActivitySnapshot {
   agentSessions: AgentActivityItem[];
   activeBranches: LocalBranchActivityItem[];
   openPrs: OwnerOpenPrSummary[];
+  recentMergedPrs?: OwnerRecentMergedPrSummary[];
+  assignedIssues?: OwnerAssignedIssueSummary[];
   omittedPrivateCount: number;
 }
+
+export type ActivityTrackerGitHubClient = Pick<GitHubHostClient, 'listOwnerOpenPrs'> &
+  Partial<
+    Pick<
+      GitHubHostClient,
+      'listOwnerOpenPrsDetailed' | 'listOwnerRecentMergedPrs' | 'listOwnerAssignedIssues'
+    >
+  >;
 
 export interface OwnerActivityTrackerOptions {
   config: PeerBotConfig;
   repo: PeerBotRepository;
-  github?: Pick<GitHubHostClient, 'listOwnerOpenPrs'> | null;
+  github?: ActivityTrackerGitHubClient | null;
   agyDbPath?: string;
   codexDbPath?: string;
   claudeProjectsDir?: string;
@@ -428,11 +443,40 @@ export function renderActivityMarkdown(
   if (snapshot.openPrs.length > 0) {
     lines.push('', '## 跟进中的 GitHub PR');
     for (const pr of snapshot.openPrs) {
-      const badge = pr.isDraft ? 'Draft' : 'Open';
+      const badgeParts = [pr.isDraft ? 'Draft' : 'Open'];
+      if (pr.checksState === 'SUCCESS') badgeParts.push('CI ✅');
+      else if (pr.checksState === 'FAILURE' || pr.checksState === 'ERROR') badgeParts.push('CI ❌');
+      else if (pr.checksState === 'PENDING' || pr.checksState === 'EXPECTED') badgeParts.push('CI ⏳');
+      if (pr.reviewDecision === 'APPROVED') badgeParts.push('已过审');
+      else if (pr.reviewDecision === 'CHANGES_REQUESTED') badgeParts.push('待修改');
+      const badge = badgeParts.join(' | ');
       const updatedMs = parseTimestampMs(pr.updatedAt);
       const rel = updatedMs ? ` · ${formatRelativeTime(updatedMs, snapshot.generatedAtMs)}` : '';
       lines.push(
         `- [${badge}] ${pr.repo}#${pr.number} ${sanitizeActivityText(pr.title, 100)} (${pr.url}${rel})`
+      );
+    }
+  }
+
+  if (snapshot.recentMergedPrs && snapshot.recentMergedPrs.length > 0) {
+    lines.push('', '## 近期已合并的 GitHub PR（最近 72 小时）');
+    for (const pr of snapshot.recentMergedPrs) {
+      const mergedMs = parseTimestampMs(pr.mergedAt);
+      const rel = mergedMs ? ` · ${formatRelativeTime(mergedMs, snapshot.generatedAtMs)}` : '';
+      lines.push(
+        `- [Merged] ${pr.repo}#${pr.number} ${sanitizeActivityText(pr.title, 100)} (${pr.url}${rel})`
+      );
+    }
+  }
+
+  if (snapshot.assignedIssues && snapshot.assignedIssues.length > 0) {
+    lines.push('', '## 名下进行中的 GitHub Issues');
+    for (const issue of snapshot.assignedIssues) {
+      const updatedMs = parseTimestampMs(issue.updatedAt);
+      const rel = updatedMs ? ` · ${formatRelativeTime(updatedMs, snapshot.generatedAtMs)}` : '';
+      const labelPart = issue.labels.length > 0 ? ` [${issue.labels.slice(0, 3).join(', ')}]` : '';
+      lines.push(
+        `- ${issue.repo}#${issue.number} ${sanitizeActivityText(issue.title, 100)}${labelPart} (${issue.url}${rel})`
       );
     }
   }
@@ -450,7 +494,7 @@ export function renderActivityMarkdown(
 export class OwnerActivityTracker {
   private readonly config: PeerBotConfig;
   private readonly repo: PeerBotRepository;
-  private readonly github: Pick<GitHubHostClient, 'listOwnerOpenPrs'> | null;
+  private readonly github: ActivityTrackerGitHubClient | null;
   private readonly agyDbPath: string;
   private readonly codexDbPath: string;
   private readonly claudeProjectsDir: string;
@@ -462,6 +506,8 @@ export class OwnerActivityTracker {
   private lastRefreshAtMs = 0;
   private lastPrFetchAtMs = 0;
   private cachedOpenPrs: OwnerOpenPrSummary[] = [];
+  private cachedRecentMergedPrs: OwnerRecentMergedPrSummary[] = [];
+  private cachedAssignedIssues: OwnerAssignedIssueSummary[] = [];
   private lastMarkdown = '';
 
   constructor(opts: OwnerActivityTrackerOptions) {
@@ -564,20 +610,42 @@ export class OwnerActivityTracker {
       activeBranches
     );
 
-    // 5. Collect Owner's Open GitHub PRs (cached across short refreshes)
+    // 5. Collect Owner's Open PRs (with CI/Review), recent Merged PRs, and Assigned Issues
     const prTtlMs = Math.max(1, this.config.activity.refreshIntervalMinutes) * 60_000;
     if (
       this.config.activity.includeOpenPrs &&
       this.github &&
       (forcePrRefresh || nowMs - this.lastPrFetchAtMs >= prTtlMs)
     ) {
-      try {
-        const fetched = await this.github.listOwnerOpenPrs(this.config.owner.githubLogin || '@me', 15);
-        this.cachedOpenPrs = fetched;
-        this.lastPrFetchAtMs = nowMs;
-      } catch (err) {
-        logger.warn('获取 GitHub Open PR 列表失败（沿用缓存）', err);
+      const login = this.config.owner.githubLogin || '@me';
+      const [openRes, mergedRes, issuesRes] = await Promise.allSettled([
+        typeof this.github.listOwnerOpenPrsDetailed === 'function'
+          ? this.github.listOwnerOpenPrsDetailed(login, 15)
+          : this.github.listOwnerOpenPrs(login, 15),
+        typeof this.github.listOwnerRecentMergedPrs === 'function'
+          ? this.github.listOwnerRecentMergedPrs(login, 10, 72)
+          : Promise.resolve([] as OwnerRecentMergedPrSummary[]),
+        typeof this.github.listOwnerAssignedIssues === 'function'
+          ? this.github.listOwnerAssignedIssues(login, 12)
+          : Promise.resolve([] as OwnerAssignedIssueSummary[]),
+      ]);
+
+      if (openRes.status === 'fulfilled') {
+        this.cachedOpenPrs = openRes.value;
+      } else {
+        logger.warn('获取 GitHub Open PR 列表失败（沿用缓存）', openRes.reason);
       }
+      if (mergedRes.status === 'fulfilled') {
+        this.cachedRecentMergedPrs = mergedRes.value;
+      } else {
+        logger.warn('获取近期已合并 GitHub PR 列表失败（沿用缓存）', mergedRes.reason);
+      }
+      if (issuesRes.status === 'fulfilled') {
+        this.cachedAssignedIssues = issuesRes.value;
+      } else {
+        logger.warn('获取名下 GitHub Issues 列表失败（沿用缓存）', issuesRes.reason);
+      }
+      this.lastPrFetchAtMs = nowMs;
     }
 
     const prCutoffMs = nowMs - 30 * 24 * 3_600_000;
@@ -596,7 +664,42 @@ export class OwnerActivityTracker {
         continue;
       }
       exposedPrs.push(pr);
-      if (exposedPrs.length >= 8) break;
+      if (exposedPrs.length >= 10) break;
+    }
+
+    const mergedCutoffMs = nowMs - 72 * 3_600_000;
+    const exposedMergedPrs: OwnerRecentMergedPrSummary[] = [];
+    for (const pr of this.cachedRecentMergedPrs) {
+      const mergedMs = parseTimestampMs(pr.mergedAt);
+      if (mergedMs && mergedMs < mergedCutoffMs) continue;
+      if (
+        !shouldExposeProject({
+          config: this.config,
+          fullRepo: pr.repo,
+          projectName: pr.repo,
+        })
+      ) {
+        omittedPrivateCount++;
+        continue;
+      }
+      exposedMergedPrs.push(pr);
+      if (exposedMergedPrs.length >= 8) break;
+    }
+
+    const exposedAssignedIssues: OwnerAssignedIssueSummary[] = [];
+    for (const issue of this.cachedAssignedIssues) {
+      if (
+        !shouldExposeProject({
+          config: this.config,
+          fullRepo: issue.repo,
+          projectName: issue.repo,
+        })
+      ) {
+        omittedPrivateCount++;
+        continue;
+      }
+      exposedAssignedIssues.push(issue);
+      if (exposedAssignedIssues.length >= 8) break;
     }
 
     const pause = this.repo.getPauseState();
@@ -612,6 +715,8 @@ export class OwnerActivityTracker {
       agentSessions: dedupedAgents,
       activeBranches: activeBranches.slice(0, 8),
       openPrs: exposedPrs,
+      recentMergedPrs: exposedMergedPrs,
+      assignedIssues: exposedAssignedIssues,
       omittedPrivateCount,
     };
 

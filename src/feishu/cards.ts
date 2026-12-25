@@ -90,13 +90,30 @@ const RISK_HEADER_MAP: Record<
   low: { badge: '知会', template: 'turquoise' },
 };
 
+function isMeaningfulVerification(verification: string | undefined): boolean {
+  if (!verification) return false;
+  const trimmed = verification.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('未执行') || trimmed.includes('纯静态')) return false;
+  const parts = trimmed
+    .split(';')
+    .map((p) => p.trim())
+    .filter((p) => p && p !== 'run_command');
+  return parts.length > 0;
+}
+
+function compactOneLine(text: string | undefined, maxLen: number): string {
+  if (!text) return '';
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
 export function buildOwnerBriefCard(params: {
   escalation: EscalationRecord;
 }): InteractiveCard {
   const { escalation } = params;
   const { brief } = escalation;
-  const isFyi = escalation.kind === 'fyi';
-  const riskMeta = RISK_HEADER_MAP[brief.riskLevel] ?? RISK_HEADER_MAP.medium;
   const guestDisplay = escalation.guestName || escalation.guestOpenId;
   const targetLine =
     escalation.repo && escalation.prNumber && escalation.prUrl
@@ -104,6 +121,236 @@ export function buildOwnerBriefCard(params: {
       : escalation.repo
         ? `\`${escalation.repo}\``
         : null;
+
+  // 1. Live Receipt card (running -> completed)
+  if (escalation.kind === 'receipt') {
+    const isRunning = escalation.status === 'running';
+    const isReplied = escalation.status === 'replied';
+    const headerTitle = isRunning
+      ? `⏳ 正在处理 · ${guestDisplay}`
+      : isReplied
+        ? `✅ 已接管回复 · ${guestDisplay}`
+        : `✅ 已回复 · ${guestDisplay}`;
+    const headerTemplate = isRunning ? 'wathet' : isReplied ? 'green' : 'grey';
+
+    const lines: string[] = [];
+    if (targetLine) {
+      lines.push(`**${guestDisplay}** · ${targetLine}`);
+    }
+    const q = compactOneLine(brief.guestMessage || brief.headline, 140);
+    if (q) {
+      lines.push(`**问**：${q}`);
+    }
+    if (!isRunning) {
+      const replySummary = compactOneLine(brief.botReply || brief.conclusion, 240);
+      if (replySummary) {
+        lines.push(`**答**：${replySummary}`);
+      }
+    } else {
+      lines.push('正在检索代码与上下文，完成后将原地更新本条卡片。');
+    }
+    if (isReplied && escalation.ownerReplyText) {
+      lines.push(`\n---\n✅ **你已补充转告**：${escalation.ownerReplyText}`);
+    }
+
+    return {
+      config: { wide_screen_mode: true, update_multi: true },
+      header: {
+        title: { tag: 'plain_text', content: headerTitle },
+        template: headerTemplate,
+      },
+      elements: [
+        {
+          tag: 'markdown',
+          content: lines.join('\n'),
+        },
+        {
+          tag: 'note',
+          elements: [
+            {
+              tag: 'plain_text',
+              content: isRunning
+                ? `实时回执（处理中），不会催办。`
+                : `仅实时回执，不会催办；如需纠偏或补充，直接引用回复即可转告 ${guestDisplay}。`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  // 2. Mandatory Error Alert card
+  if (escalation.kind === 'error') {
+    const isResolved = escalation.status === 'replied' || escalation.status === 'dismissed';
+    const lines: string[] = [
+      `**${guestDisplay}**${targetLine ? ` · ${targetLine}` : ''}`,
+    ];
+    const q = compactOneLine(brief.guestMessage || brief.headline, 180);
+    if (q) {
+      lines.push(`**同事原话**：${q}`);
+    }
+    if (brief.errorDetail || brief.conclusion) {
+      lines.push(`**报错原因**：\`${compactOneLine(brief.errorDetail || brief.conclusion, 260)}\``);
+    }
+    if (brief.decisionNeeded) {
+      lines.push(`**已给同事兜底回复**：${brief.decisionNeeded}`);
+    }
+    if (escalation.status === 'replied' && escalation.ownerReplyText) {
+      lines.push(`\n---\n✅ **你已接管回复**：${escalation.ownerReplyText}`);
+    } else if (escalation.status === 'dismissed') {
+      lines.push(`\n---\n✅ **已处理**`);
+    }
+
+    const actions: InteractiveCardActionItem[] = [];
+    if (!isResolved) {
+      actions.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '已知晓' },
+        type: 'default',
+        value: {
+          action: 'dismiss_escalation',
+          escalationId: escalation.id,
+        },
+      });
+    }
+
+    return {
+      config: { wide_screen_mode: true, update_multi: true },
+      header: {
+        title: {
+          tag: 'plain_text',
+          content: isResolved
+            ? `✅ 异常已处理 · ${guestDisplay}`
+            : `❌ 处理失败 · ${brief.headline || guestDisplay}`,
+        },
+        template: isResolved ? 'green' : 'red',
+      },
+      elements: [
+        {
+          tag: 'markdown',
+          content: lines.join('\n'),
+        },
+        ...(actions.length > 0 ? [{ tag: 'action' as const, actions }] : []),
+        {
+          tag: 'note',
+          elements: [
+            {
+              tag: 'plain_text',
+              content: `直接引用回复这条消息即可由你接管回复 ${guestDisplay}。`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  // 3. Task Assignment / Handoff Approval card
+  if (escalation.kind === 'task_assign') {
+    const assignTarget = brief.assignTarget;
+    const issues = assignTarget?.issues ?? [];
+    const isResolved =
+      escalation.status === 'assigned' ||
+      escalation.status === 'replied' ||
+      escalation.status === 'dismissed' ||
+      escalation.status === 'merged_or_closed';
+
+    const lines: string[] = [
+      `**${guestDisplay}**${targetLine ? ` · ${targetLine}` : ''}`,
+      '',
+      brief.conclusion,
+    ];
+
+    if (issues.length > 0) {
+      const issueLinks = issues
+        .map((iss) => {
+          const url =
+            iss.url ||
+            (assignTarget?.repo
+              ? `https://github.com/${assignTarget.repo}/issues/${iss.number}`
+              : '');
+          const label = `#${iss.number}${iss.title ? ` ${compactOneLine(iss.title, 40)}` : ''}`;
+          return url ? `[${label}](${url})` : label;
+        })
+        .join(' · ');
+      lines.push('', `**涉及 Issue**：${issueLinks}`);
+    }
+
+    if (brief.decisionNeeded && brief.decisionNeeded !== brief.conclusion) {
+      lines.push('', `**待确认**：${brief.decisionNeeded}`);
+    }
+
+    if (escalation.status === 'assigned') {
+      const nums = assignTarget?.assignedNumbers?.length
+        ? assignTarget.assignedNumbers.map((n) => `#${n}`).join(', ')
+        : issues.map((i) => `#${i.number}`).join(', ');
+      lines.push(`\n---\n✅ **已认领并 Assign 给你**：${nums}`);
+    } else if (escalation.status === 'replied') {
+      lines.push(`\n---\n✅ **你已回复**：${escalation.ownerReplyText || ''}`);
+    } else if (escalation.status === 'dismissed') {
+      lines.push(`\n---\n✅ **已处理 / 暂不认领**`);
+    }
+
+    const actions: InteractiveCardActionItem[] = [];
+    if (!isResolved && assignTarget && issues.length > 0) {
+      actions.push({
+        tag: 'button',
+        text: {
+          tag: 'plain_text',
+          content:
+            issues.length === 1
+              ? `✅ 认领 #${issues[0]!.number}（Assign 给我）`
+              : `✅ 全部认领（Assign ${issues.length} 个 Issue）`,
+        },
+        type: 'primary',
+        value: {
+          action: 'assign_issues',
+          escalationId: escalation.id,
+        },
+      });
+    }
+    if (!isResolved) {
+      actions.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '暂不认领 / 已处理' },
+        type: 'default',
+        value: {
+          action: 'dismiss_escalation',
+          escalationId: escalation.id,
+        },
+      });
+    }
+
+    return {
+      config: { wide_screen_mode: true, update_multi: true },
+      header: {
+        title: {
+          tag: 'plain_text',
+          content: `📥 任务派单 · ${brief.headline}`,
+        },
+        template: isResolved ? 'green' : 'orange',
+      },
+      elements: [
+        {
+          tag: 'markdown',
+          content: lines.join('\n'),
+        },
+        ...(actions.length > 0 ? [{ tag: 'action' as const, actions }] : []),
+        {
+          tag: 'note',
+          elements: [
+            {
+              tag: 'plain_text',
+              content: `点击「认领」由宿主机执行 GitHub Assign 并通知 ${guestDisplay}；也可直接引用回复说明排期或调整。`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  // 4. Decision / FYI cards (original behavior with clean verification filtering)
+  const isFyi = escalation.kind === 'fyi';
+  const riskMeta = RISK_HEADER_MAP[brief.riskLevel] ?? RISK_HEADER_MAP.medium;
 
   const actions: InteractiveCardActionItem[] = [];
   if (escalation.prUrl) {
@@ -148,11 +395,7 @@ export function buildOwnerBriefCard(params: {
       isFyi ? `**同步原因**：${brief.decisionNeeded}` : `**需要你定一下**：${brief.decisionNeeded}`
     );
   }
-  if (
-    brief.verification &&
-    !brief.verification.includes('未执行') &&
-    !brief.verification.includes('纯静态')
-  ) {
+  if (isMeaningfulVerification(brief.verification)) {
     lines.push(`**本地验证**：${brief.verification}`);
   }
   if (statusBanner) {

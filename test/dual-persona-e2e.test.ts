@@ -138,6 +138,7 @@ describe('Pure Colleague Chat, Autonomous Escalation & Silent Brain Flow', () =>
         PEER_BOT_OWNER_NAME: '明良',
         PEER_BOT_ALLOWED_REPOS: 'labring/*',
         PEER_BOT_GITHUB_REVIEW_MODE: 'off',
+        PEER_BOT_OWNER_NOTIFY_MODE: 'important_only',
         // Disable real CLI binaries inside unit test so structured helpers use deterministic fallback
         PEER_BOT_AGY_BIN: '/nonexistent/agy',
         PEER_BOT_CODEX_BIN: '/nonexistent/codex',

@@ -75,7 +75,8 @@ async function main(): Promise<void> {
     },
   });
 
-  const envPath = path.join(config.paths.projectRoot, '.env');
+  ensureDir(config.paths.dataDir, 0o700);
+  const envPath = path.join(config.paths.dataDir, '.env');
   const templatePath = path.join(config.paths.projectRoot, '.env.template');
   let envText = fs.existsSync(envPath)
     ? fs.readFileSync(envPath, 'utf8')

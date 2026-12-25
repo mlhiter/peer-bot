@@ -85,6 +85,7 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
       pr_number INTEGER,
       pr_url TEXT,
       pr_title TEXT,
+      topic_key TEXT,
       brief_json TEXT NOT NULL,
       owner_reply_text TEXT,
       status TEXT NOT NULL,
@@ -139,6 +140,9 @@ export function openDatabase(sqlitePath: string): DatabaseSync {
   );
   if (!escalationColumns.has('kind')) {
     db.exec(`ALTER TABLE escalations ADD COLUMN kind TEXT NOT NULL DEFAULT 'decision'`);
+  }
+  if (!escalationColumns.has('topic_key')) {
+    db.exec(`ALTER TABLE escalations ADD COLUMN topic_key TEXT`);
   }
 
   return db;

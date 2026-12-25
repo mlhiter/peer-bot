@@ -13,6 +13,7 @@ import { FeishuGateway } from './feishu/gateway.js';
 import { prepareSandboxHome } from './sandbox/home.js';
 import { logger } from './utils/logger.js';
 import { GitHubHostClient } from './workspace/github.js';
+import { GitHubReadOnlyProxyServer } from './workspace/github-ro-proxy.js';
 import { WorktreeManager } from './workspace/worktree.js';
 import path from 'node:path';
 
@@ -43,6 +44,12 @@ async function main(): Promise<void> {
   repo.pruneOldProcessedEvents();
 
   const github = new GitHubHostClient();
+  const githubProxy = config.githubReadProxy.enabled
+    ? new GitHubReadOnlyProxyServer(config, github)
+    : null;
+  if (githubProxy) {
+    await githubProxy.start();
+  }
   const worktrees = new WorktreeManager(config);
   const queue = new SerialTaskQueue();
   const gateway = new FeishuGateway(config);
@@ -59,6 +66,7 @@ async function main(): Promise<void> {
     messenger: gateway,
     queue,
     github,
+    githubProxy,
     worktrees,
     activityTracker,
     runnerFactory: (engine) => createAgentRunner(config, engine),
@@ -71,6 +79,7 @@ async function main(): Promise<void> {
     messenger: gateway,
     queue,
     guestController,
+    github,
     activityTracker,
   });
 
@@ -113,6 +122,8 @@ async function main(): Promise<void> {
     sandboxEnabled: config.sandbox.enabled,
     activityEnabled: config.activity.enabled,
     githubReviewMode: config.githubReview.mode,
+    githubReadProxyEnabled: Boolean(githubProxy),
+    ownerNotifyMode: config.ownerNotify.mode,
     escalationMode: config.escalation.mode,
     autoLearnBrain: config.brain.autoLearn,
     codexAuthSynced: sandboxStatus.codexAuthSynced,
@@ -139,6 +150,7 @@ async function main(): Promise<void> {
     activityTracker.stop();
     reminderScheduler.stop();
     clearInterval(gcInterval);
+    void githubProxy?.stop().catch(() => {});
     gateway.stop();
     try {
       db.close();

@@ -33,6 +33,7 @@ export class AgyRunner implements AgentRunner {
       config: this.config,
       sessionId: input.sessionId,
       extraBinDirs: [path.dirname(agyBin)],
+      githubProxy: input.githubProxy,
     });
 
     const isExternallySandboxed =
@@ -121,7 +122,19 @@ export class AgyRunner implements AgentRunner {
             } else if (stepType && stepType !== 'user_input') {
               const toolLabel = String(step.tool_name || step.name || stepType);
               if ((stepType === 'run_command' || toolLabel === 'run_command') && step.state === 'DONE') {
-                executedCommands.push(String(step.command || 'run_command'));
+                const rawCmd =
+                  step.command ??
+                  step.command_line ??
+                  step.commandLine ??
+                  step.input?.CommandLine ??
+                  step.input?.command ??
+                  '';
+                const cleanedCmd = String(rawCmd).replace(/\s+/g, ' ').trim();
+                if (cleanedCmd && cleanedCmd !== 'run_command') {
+                  executedCommands.push(
+                    cleanedCmd.length > 96 ? `${cleanedCmd.slice(0, 93)}...` : cleanedCmd
+                  );
+                }
               }
               input.onProgress?.({
                 phase: 'tool',

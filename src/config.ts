@@ -89,6 +89,17 @@ const RawConfigSchema = z.object({
       mode: z.enum(['smart', 'decision_only', 'off']).default('smart'),
     })
     .default({}),
+  ownerNotify: z
+    .object({
+      mode: z.enum(['live', 'important_only', 'off']).default('live'),
+      alertOnError: z.boolean().default(true),
+    })
+    .default({}),
+  githubReadProxy: z
+    .object({
+      enabled: z.boolean().default(true),
+    })
+    .default({}),
   session: z
     .object({
       idleResetHours: z.number().positive().max(168).default(6),
@@ -112,6 +123,7 @@ export interface RuntimePaths {
   stateDir: string;
   sqlitePath: string;
   sandboxHomeDir: string;
+  runtimeDir: string;
   reposDir: string;
   workspacesDir: string;
   cacheDir: string;
@@ -163,8 +175,10 @@ export function loadConfig(opts?: {
   skipDotenv?: boolean;
 }): PeerBotConfig {
   const cwd = opts?.cwd ?? process.cwd();
+  const initialDataDir = expandHome(opts?.env?.PEER_BOT_DATA_DIR?.trim() || process.env.PEER_BOT_DATA_DIR?.trim() || '~/.peer-bot');
   if (!opts?.skipDotenv) {
     dotenv.config({ path: path.join(cwd, '.env'), quiet: true });
+    dotenv.config({ path: path.join(initialDataDir, '.env'), quiet: true });
   }
   const env = opts?.env ?? process.env;
 
@@ -274,6 +288,24 @@ export function loadConfig(opts?: {
     base.escalation.mode = escMode;
   }
 
+  const ownerNotifyMode = env.PEER_BOT_OWNER_NOTIFY_MODE?.trim().toLowerCase();
+  if (
+    ownerNotifyMode === 'live' ||
+    ownerNotifyMode === 'important_only' ||
+    ownerNotifyMode === 'off'
+  ) {
+    base.ownerNotify.mode = ownerNotifyMode;
+  }
+  const alertOnError = parseBoolEnv(env.PEER_BOT_OWNER_ALERT_ON_ERROR);
+  if (alertOnError !== undefined) {
+    base.ownerNotify.alertOnError = alertOnError;
+  }
+
+  const ghRoProxyEnabled = parseBoolEnv(env.PEER_BOT_GITHUB_RO_PROXY_ENABLED);
+  if (ghRoProxyEnabled !== undefined) {
+    base.githubReadProxy.enabled = ghRoProxyEnabled;
+  }
+
   const idleResetHours = parseIntEnv(env.PEER_BOT_SESSION_IDLE_RESET_HOURS);
   if (idleResetHours !== undefined) {
     base.session.idleResetHours = idleResetHours;
@@ -310,6 +342,7 @@ export function loadConfig(opts?: {
       stateDir: path.join(resolvedDataDir, 'state'),
       sqlitePath: path.join(resolvedDataDir, 'state', 'peer-bot.sqlite'),
       sandboxHomeDir: path.join(resolvedDataDir, 'sandbox-home'),
+      runtimeDir: path.join(resolvedDataDir, 'runtime'),
       reposDir: path.join(resolvedDataDir, 'repos'),
       workspacesDir: path.join(resolvedDataDir, 'workspaces'),
       cacheDir: path.join(resolvedDataDir, 'cache'),
@@ -339,17 +372,34 @@ export function isRepoAllowed(config: PeerBotConfig, repoFullName: string): bool
 }
 
 export function detectMentionedAllowedRepo(config: PeerBotConfig, text: string): string | null {
-  // 1. Explicit owner/repo mention in text (excluding PR URLs which are parsed separately)
+  // 1. Explicit GitHub URL mention (e.g. https://github.com/owner/repo/issues/229)
+  // Parse owner/repo directly from GitHub URLs first so path segments like `repo/issues`
+  // are never mistaken for `owner/repo` names.
+  const ghUrlRegex =
+    /https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:[/?#][^\s)>]*)?/gi;
+  for (const match of text.matchAll(ghUrlRegex)) {
+    const owner = match[1];
+    const repo = match[2]?.replace(/\.git$/i, '');
+    if (owner && repo) {
+      const candidate = `${owner}/${repo}`;
+      if (isRepoAllowed(config, candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  // 2. Explicit owner/repo mention outside of URLs
+  const textWithoutUrls = text.replace(/https?:\/\/\S+/gi, ' ');
   const repoRegex = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/g;
-  for (const match of text.matchAll(repoRegex)) {
+  for (const match of textWithoutUrls.matchAll(repoRegex)) {
     const candidate = match[1];
     if (candidate && isRepoAllowed(config, candidate)) {
       return candidate;
     }
   }
 
-  // 2. Configured aliases or exact repo basename in repoHints
-  const lower = text.toLowerCase();
+  // 3. Configured aliases or exact repo basename in repoHints
+  const lower = textWithoutUrls.toLowerCase();
   for (const [repoFullName, hint] of Object.entries(config.repos.repoHints)) {
     if (!isRepoAllowed(config, repoFullName)) continue;
     const [, shortName] = repoFullName.split('/');
