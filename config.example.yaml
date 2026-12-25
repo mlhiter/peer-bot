@@ -78,6 +78,16 @@ escalation:
   # 自主上升策略: smart（需拍板 + 重要知会 FYI）| decision_only（仅需拍板/阻塞/同事明确转告）| off（关闭）
   mode: "smart"
 
+ownerNotify:
+  # 主人感知粒度: live（每轮同事交互单卡原地更新：处理中 -> 已回复/待拍板/待认领/失败）| important_only（仅异常/派活/拍板/FYI）| off
+  mode: "live"
+  # 访客任务失败或超时时是否强制向主人告警（不静默吞错）
+  alertOnError: true
+
+githubReadProxy:
+  # 宿主机本机回环只读 GitHub 代理（沙箱通过 `peer-gh` 仅可只读查询 allowedRepos 的 Issue/PR/Diff/CI，绝不暴露 GH_TOKEN 与写接口）
+  enabled: true
+
 session:
   # 同事长时间未对话后再发无关新消息时自动切到干净上下文（小时）；发新 PR 链接也会自动切换
   idleResetHours: 6

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { PeerBotConfig } from '../config.js';
 import { ensureDir } from '../utils/paths.js';
+import { renderPeerGhCliScript } from '../workspace/github-ro-proxy.js';
 
 function syncAuthFileIfPresent(srcPath: string, destPath: string): boolean {
   if (!fs.existsSync(srcPath)) return false;
@@ -36,6 +37,12 @@ export function prepareSandboxHome(config: PeerBotConfig): SandboxHomeStatus {
   ensureDir(cacheDir, 0o700);
   ensureDir(path.join(sandboxHomeDir, 'tmp'), 0o700);
   ensureDir(path.join(sandboxHomeDir, 'scratch'), 0o700);
+  const sandboxBinDir = ensureDir(path.join(sandboxHomeDir, 'bin'), 0o700);
+
+  // Install read-only GitHub query proxy CLI (`peer-gh`) into sandbox PATH
+  const peerGhPath = path.join(sandboxBinDir, 'peer-gh');
+  fs.writeFileSync(peerGhPath, renderPeerGhCliScript(), { encoding: 'utf8', mode: 0o755 });
+  fs.chmodSync(peerGhPath, 0o755);
 
   // Clean .npmrc (blocks fallback to real ~/.npmrc token)
   const npmrcPath = path.join(sandboxHomeDir, '.npmrc');

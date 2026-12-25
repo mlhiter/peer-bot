@@ -20,14 +20,15 @@
    - 同事在飞书私聊里直接丢 GitHub PR 链接或问代码问题，收到后仅贴轻量表情回应，分析完以**普通飞书聊天气泡**简洁直给结论（无工单大卡片、无操作按钮、不暴露“会话/沙箱/Brain”等内部概念）。
    - **GitHub PR Inline Review 自动同步与 Auto-Resolve**：宿主机在 Review 完成后自动通过 GitHub PR Review API 发布可 Resolve 的行级 Inline Review Comments（发现红线阻塞项时提交 `REQUEST_CHANGES`，本人 PR 自动降级为 `COMMENT`；超出 diff hunk 的说明自动并入总评，避免 422 失败）。
    - 上下文全自动管理：丢新 PR 链接或长时间闲置聊新话题自动切换干净上下文；当同事修改代码 Push 新提交后，直接说“改好了再看下”，自动提取 `old_sha..new_sha` 增量 diff 复查，并自动回复 + 调用 GraphQL `resolveReviewThread` 关闭已修复的分身旧 thread。
-2. **自主上升 + 静默演进（按 `sender_open_id` 严格分流）**
-   - **访客模式**：像真人同事一样自然对话，无需点击“转给本人”或“新建会话”按钮。遇到解决不了的问题、踩红线、高风险改动、同事明确要求转告，或值得主人知晓一眼的重要变更时，分身**主动上升发消息给主人**，并顺嘴自然告知同事。
+2. **自主上升 + 派活审批 + 全流程感知（按 `sender_open_id` 严格分流）**
+   - **访客模式**：像真人同事一样自然对话。支持直接解析 GitHub PR 和 Issue 链接（含同消息多 `#编号`）；遇到同事追问 Issue/PR 进展或某 PR 改动时，分身通过宿主机**白名单只读 GitHub 代理 (`peer-gh`)** + 增强工作快照（含 CI/Review、近期已合并 PR、名下 Issues）直接查清客观事实作答，不甩锅给主人；遇到同事“派活 / 要求 assign 并开工”时，先只读摸底代码与依赖，再向主人发出 **「📥 任务派单」审批卡片**。
    - **主人模式**：
-     - 平时零打扰；仅在分身自主上升时接收精简汇报（严格区分「📌 需拍板（进入温和提醒）」与「💬 仅知会 FYI（不催办）」，同 PR 自动去重更新）；
-     - 直接在飞书中 **「引用回复」** 上升/知会/提醒消息，拍板意见以自然口吻自动转告给发起同事并同步写入上下文；
+     - **全流程单卡感知（`ownerNotify.mode=live`）**：同事发来消息即推送紧凑状态卡（`⏳ 处理中`），完成后**原地更新同一条卡片**为 `✅ 已回复`（不催办）/ `📥 任务派单` / `📌 需拍板` / `❌ 处理失败`（报错与超时强制实时告警，绝不静默吞错）；
+     - **一键认领 Issue**：点击「📥 任务派单」卡片按钮后，由宿主机执行 `gh issue edit --add-assignee` 并自然通知发起同事；
+     - 直接在飞书中 **「引用回复」** 任意卡片（回执/派单/上升/异常告警），意见自动转告给发起同事并同步写入上下文；本人私聊提问时自动带入最近同事对话上下文；
      - **后台静默沉淀 `brain/*.md`**：引用回复后自动过滤一次性口语（如“LGTM / 先合吧”），仅将可复用工程规则静默提炼写入 `brain/*.md` 并本地 Git 提交；
-     - 支持 `/pause [原因]`（暂停期间同事消息自动转交）、`/resume`、`/status`、`/activity`、`/note <说明>`、`/learn <规则>`；
-     - 内置**超时温和提醒**：工作日活跃时段自动巡检待拍板事项（跳过 FYI 知会），**提醒前先调 `gh pr view` 实时校验，自动静默跳过已合并（`MERGED`）或已关闭（`CLOSED`）的 PR**。
+     - 支持 `/pause [原因]`、`/resume`、`/status`、`/recent [条数]`、`/activity`、`/note <说明>`、`/learn <规则>`；
+     - 内置**超时温和提醒**：工作日活跃时段自动巡检待拍板/待认领事项（跳过 FYI、实时回执与异常记录），**提醒前先调 `gh pr view` 实时校验，自动静默跳过已合并（`MERGED`）或已关闭（`CLOSED`）的 PR**。
 3. **四层隐私硬隔离 + 18GB Mac 资源护栏**
    - **宿主与沙箱凭据分离**：宿主机代为执行 `gh` PR 查询、白名单仓库 Inline Review 同步与 `git fetch`，访客沙箱子进程**零 `GH_TOKEN` / `FEISHU_APP_SECRET` / `SSH_AUTH_SOCK` / `KUBECONFIG` 注入**，Agent 本身绝无直接操作远端凭据的能力。
    - **工作区物理隔离**：访客任务仅在 `~/.peer-bot/workspaces/<repo>/<session-id>` 独立临时 `git worktree` 中执行，绝不触碰主人正在开发的任何工作目录。
@@ -74,15 +75,15 @@ pnpm brain:bootstrap --repos owner/repo1,owner/repo2 --limit 80 --dry-run
 pnpm brain:bootstrap --limit 60
 ```
 
-### 5. 启动或安装为 macOS 常驻后台服务 (`launchd`)
+### 5. 独立部署为 macOS 常驻后台服务 (`launchd`)
 ```bash
-# 安装并启动 macOS LaunchAgent 常驻服务（开机/重启自动拉起，日志位于 ~/.peer-bot/logs/）
+# 编译并独立部署到 ~/.peer-bot/runtime/（不依赖任何 git workspace，删掉/归档当前目录服务仍照常运行）
 pnpm service:install
 
 # 查看常驻服务状态与最新运行日志
 pnpm service:status
 
-# 代码变更后重新编译并平滑重启服务 / 停止服务
+# 代码变更后重新编译、同步独立运行目录并平滑重启服务 / 停止服务
 pnpm service:restart
 pnpm service:stop
 
@@ -101,7 +102,8 @@ pnpm dev
 - **直接引用回复上升/知会/提醒消息**：意见自动以自然口吻转告给发起同事，并后台自动判断是否沉淀至 `brain/*.md`
 - `/pause [原因]`：暂停本机自动接单（暂停期间同事消息自动转交给你）
 - `/resume`：恢复本机自动接单
-- `/status`：查看队列、自主上升策略、待拍板事项、在忙摘要与白名单仓库状态
+- `/status`：查看队列、感知模式、只读代理、自主上升策略、待拍板/待认领事项与白名单仓库状态
+- `/recent [条数]`：查看最近同事交互记录、处理状态与报错摘要
 - `/activity`：立即刷新并预览同事可见的脱敏工作摘要原文
 - `/note <状态说明>`：设置置顶的在忙状态说明（清空发 `/note clear`）
 - `/learn <规则或踩坑经验>`：手动将一条经验提炼写入 `~/.peer-bot/brain/*.md`

@@ -1,6 +1,7 @@
 import type { PeerBotConfig } from '../config.js';
 import type { BrainSnapshot } from '../brain/store.js';
-import type { PrMetadata, PrReviewThread } from '../workspace/github.js';
+import type { EscalationRecord } from '../db/repositories.js';
+import type { IssueMetadata, PrMetadata, PrReviewThread } from '../workspace/github.js';
 import { REVIEW_JSON_FENCE_TAG } from '../workspace/github-review.js';
 import { ESCALATION_JSON_FENCE_TAG } from '../core/escalation.js';
 
@@ -12,6 +13,7 @@ export interface PromptBuildInput {
   userMessage: string;
   activeRepo?: string | null;
   pr?: PrMetadata | null;
+  issues?: IssueMetadata[];
   isBarePrLinkOnly?: boolean;
   incrementalInfo?: {
     previousSha: string;
@@ -22,7 +24,9 @@ export interface PromptBuildInput {
   openPeerBotThreads?: PrReviewThread[];
   includeGitHubReviewOutput?: boolean;
   includeEscalationOutput?: boolean;
+  githubProxyAvailable?: boolean;
   pendingOwnerNotes?: string[];
+  recentGuestInteractions?: EscalationRecord[];
   activitySummary?: string | null;
   activityFilePath?: string | null;
 }
@@ -36,12 +40,15 @@ export function buildGuestTurnPrompt(input: PromptBuildInput): string {
     userMessage,
     activeRepo,
     pr,
+    issues = [],
     isBarePrLinkOnly,
     incrementalInfo,
     openPeerBotThreads = [],
     includeGitHubReviewOutput = false,
     includeEscalationOutput = false,
+    githubProxyAvailable = false,
     pendingOwnerNotes = [],
+    recentGuestInteractions = [],
     activitySummary,
     activityFilePath,
   } = input;
@@ -62,9 +69,9 @@ export function buildGuestTurnPrompt(input: PromptBuildInput): string {
         '   - 正常问题一两句直奔重点；看 PR 先一句话说整体行不行，再把真正要改或注意的点按轻重用人话列出来（顺手带 `路径:行号`）。没啥问题就干脆说“看完了，整体 OK”。',
         '   - 本地验证只在有实际结论时顺嘴提一句（例如“单测跑过了”或“`foo.test.ts` 挂在 xxx”），没跑或无关紧要的命令不要罗列。',
         '2. **安全与隐私边界（内部遵守，无需反复向同事声明）**：',
-        '   - 只在当前代码目录里读代码和跑轻量定向验证，绝不尝试访问宿主私人目录、环境变量密钥或执行远端写操作（`git push`、改库等）。',
+        '   - 只在当前代码目录里读代码和跑轻量定向验证，绝不尝试访问宿主私人目录、环境变量密钥或执行远端写操作（`git push`、改库、直接 assign/comment/merge 等）。',
         '   - 遵守 18GB Mac 内存护栏：绝不并发跑多个全仓重型检查，只针对变更相关的子包/单测做定向验证。',
-        '   - 若同事问主人最近在忙什么或 Agent 在跑什么，仅依据 `<OWNER_ACTIVITY_SNAPSHOT>` 里的脱敏内容自然简明回答，不编造快照外的细节。',
+        '   - 若同事问主人最近在忙什么、某个系列 Issue/PR 的进展、或某个 PR 改了什么，必须先结合 `<OWNER_ACTIVITY_SNAPSHOT>`、本地代码与只读查询工具（`peer-gh`，如可用）查清客观事实直接回答，**严禁把能查证出来的进展/改动事实甩给主人**。',
         '3. **严格对齐主人的技术红线、偏好与踩坑经验**：',
         '',
         `<BRAIN_SOUL path="${brain.brainDir}/SOUL.md">\n${brain.files['SOUL.md'].trim()}\n</BRAIN_SOUL>`,
@@ -88,6 +95,50 @@ export function buildGuestTurnPrompt(input: PromptBuildInput): string {
     );
   }
 
+  if (githubProxyAvailable) {
+    const allowedHint =
+      config.repos.allowedRepos.length > 0
+        ? config.repos.allowedRepos.join(', ')
+        : '白名单仓库';
+    sections.push(
+      [
+        '## 可用的只读 GitHub 实时查询工具 (`peer-gh`)',
+        `你可以在命令里直接运行 \`peer-gh\` 查询白名单仓库（${allowedHint}）的实时 Issue / PR / Diff / CI / Review 进展（仅只读，无需 Token）：`,
+        '- 查单个 Issue 详情：`peer-gh issue view <owner/repo> <number>`',
+        '- 按关键词/状态搜 Issue：`peer-gh issue list <owner/repo> --state all --search "<keyword>" --limit 20`',
+        '- 查单个 PR 详情（含 CI 与 Review 状态）：`peer-gh pr view <owner/repo> <number>`',
+        '- 查单个 PR 的代码 Diff：`peer-gh pr diff <owner/repo> <number>`',
+        '- 按关键词/状态搜 PR（含已合并）：`peer-gh pr list <owner/repo> --state all --search "<keyword>" --limit 20`',
+        '- 遇到同事追问“某某系列 issue 进展如何”“#246 改了什么”“哪个 PR 过审了/合入了”，务必直接用 `peer-gh` 查清真实状态再作答，不要猜，也不要因为偷懒没查就甩给主人。',
+      ].join('\n')
+    );
+  }
+
+  if (recentGuestInteractions.length > 0) {
+    sections.push(
+      [
+        '## 最近刚处理/同步给你的同事对话上下文（供你直接追问“上面那个问题”时参考）',
+        ...recentGuestInteractions.map((esc, idx) => {
+          const guest = esc.guestName || esc.guestOpenId;
+          const target = esc.repo
+            ? esc.prNumber
+              ? `${esc.repo}#${esc.prNumber}`
+              : esc.repo
+            : '';
+          const header = `${idx + 1}. [${esc.kind}/${esc.status}] ${guest}${target ? ` (${target})` : ''} — ${esc.brief.headline}`;
+          const details = [
+            esc.brief.guestMessage ? `   - 同事问：${esc.brief.guestMessage.slice(0, 180)}` : '',
+            esc.brief.conclusion ? `   - 摘要：${esc.brief.conclusion.slice(0, 220)}` : '',
+            esc.brief.decisionNeeded ? `   - 待确认：${esc.brief.decisionNeeded.slice(0, 180)}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          return details ? `${header}\n${details}` : header;
+        }),
+      ].join('\n')
+    );
+  }
+
   if (pendingOwnerNotes.length > 0) {
     sections.push(
       [
@@ -107,6 +158,30 @@ export function buildGuestTurnPrompt(input: PromptBuildInput): string {
       hintLines.push(`- 仓库说明: ${repoHint.notes}`);
     }
     sections.push(hintLines.join('\n'));
+  }
+
+  if (issues.length > 0) {
+    const issueBlocks = issues.map((iss) => {
+      const assignees = iss.assignees.length > 0 ? iss.assignees.join(', ') : '未指派';
+      const labels = iss.labels.length > 0 ? iss.labels.join(', ') : '无';
+      const bodyPreview = iss.body.trim().slice(0, 1200) || '（无正文描述）';
+      const commentsPreview =
+        iss.comments.length > 0
+          ? `\n  - 最近评论：\n${iss.comments
+              .slice(-4)
+              .map((c) => `    - @${c.author}: ${c.body.replace(/\s+/g, ' ').slice(0, 220)}`)
+              .join('\n')}`
+          : '';
+      return [
+        `### Issue ${iss.repo}#${iss.number}: ${iss.title}`,
+        `- 状态: ${iss.state} | Assignees: ${assignees} | Labels: ${labels} | 链接: ${iss.url}`,
+        `- 正文摘录:\n${bodyPreview}`,
+        commentsPreview,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    });
+    sections.push(['## 同事提及的 GitHub Issue 详情（宿主机预拉取）', ...issueBlocks].join('\n\n'));
   }
 
   if (pr) {
@@ -183,19 +258,22 @@ export function buildGuestTurnPrompt(input: PromptBuildInput): string {
   if (includeEscalationOutput) {
     sections.push(
       [
-        `## 自主上升判断（后台解析并剥离，不会露给同事）`,
-        `如果你判断这件事需要让 ${config.owner.name} 知道或介入，请在正文**最末尾**附加一个合法 JSON 围栏块（围栏名必须精确为 \`${ESCALATION_JSON_FENCE_TAG}\`）：`,
-        '- `"level": "decision"`：遇到你解决不了的问题、触及红线（`REDLINES.md`）、高风险安全/数据/架构变更、或者同事明确想让你转告/请本人确认；',
+        `## 自主上升与派活判断（后台解析并剥离，不会露给同事）`,
+        `如果你判断这件事需要让 ${config.owner.name} 审批、认领或拍板，请在正文**最末尾**附加一个合法 JSON 围栏块（围栏名必须精确为 \`${ESCALATION_JSON_FENCE_TAG}\`）：`,
+        '- `"level": "task_assign"`：同事明确想把 GitHub Issue/任务派给你或要求“assign 给自己、开始执行”。你必须先用只读代码和 `peer-gh` 摸清涉及 Issue 的现状、依赖关系和可执行性，自然告知同事“assign 和排期开工需要本人确认，我已整理好推给他”，并在 JSON 中填好 `"repo"` 和 `"assignIssues": [229, 230]`；',
+        '- `"level": "decision"`：遇到你查完事实后仍需主观拍板/调整排期/触及红线（`REDLINES.md`）/高风险安全与数据变更/同事明确要求转告；',
         `- \`"level": "fyi"\`：不一定会阻塞同事修改，但改动涉及核心模块/公共契约/重要风险，你觉得 ${config.owner.name} 最好知道一眼；`,
-        '- **如果常规问题你自己就能说清解决，无需打扰主人，直接省略这个代码块即可**（不要滥用上升制造噪音）。',
-        `- 一旦你决定上升（\`decision\` 或 \`fyi\`），请在给同事的正文里用极自然的一句话顺带告知（例如“这块改动影响比较大，我顺手跟 ${config.owner.name} 说一声让他也看眼”）。`,
+        '- **严禁滥用上升**：凡是纯事实查询（比如某个系列 Issue/PR 进展、谁合了谁没合、CI 绿没绿、某个 PR 改了什么），自己用 `peer-gh` 和代码查清楚直接回答即可，**不要输出这个代码块**。',
+        `- 一旦你决定上升（\`task_assign\` / \`decision\` / \`fyi\`），请在给同事的正文里用极自然的一句话顺带告知（例如“assign 和开工排期我得先给 ${config.owner.name} 确认一下，已经把整理好的情况推给他了”）。`,
         '```' + ESCALATION_JSON_FENCE_TAG,
         '{',
-        '  "level": "decision | fyi",',
+        '  "level": "task_assign | decision | fyi",',
         '  "riskLevel": "blocker | high | medium | low",',
         '  "headline": "一句话概括什么事（不超过 35 字）",',
-        '  "summary": "给主人看的简明结论或背景（1-2 句）",',
-        '  "reason": "为什么需要主人看一眼或拍板（直说关键点）"',
+        '  "summary": "给主人看的简明结论或预研摸底（1-2 句）",',
+        '  "reason": "为什么需要主人认领、看一眼或拍板（直说关键点）",',
+        '  "repo": "owner/repo（仅 task_assign 时填写）",',
+        '  "assignIssues": [229, 230]',
         '}',
         '```',
       ].join('\n')

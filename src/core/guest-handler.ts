@@ -11,6 +11,7 @@ import type {
   OwnerBriefPayload,
   PeerBotRepository,
   SessionRecord,
+  TaskAssignPayload,
   TaskKind,
 } from '../db/repositories.js';
 import {
@@ -21,10 +22,15 @@ import {
 import type { FeishuMessenger, InboundMessageEvent } from '../feishu/types.js';
 import { ensureSessionScratchDir } from '../sandbox/home.js';
 import {
+  extractGitHubIssueLinks,
   extractGitHubPrLinks,
+  extractHashNumberReferences,
   type GitHubHostClient,
+  type IssueMetadata,
+  type ParsedIssueLink,
   type PrMetadata,
 } from '../workspace/github.js';
+import type { GitHubReadOnlyProxyServer } from '../workspace/github-ro-proxy.js';
 import {
   buildPreparedGitHubReviewSync,
   extractStructuredGitHubReview,
@@ -37,6 +43,7 @@ import { buildFallbackOwnerBrief } from '../agents/structured-llm.js';
 import type { AgentRunner } from '../agents/types.js';
 import {
   detectExplicitColleagueEscalationRequest,
+  detectTaskAssignmentIntent,
   extractStructuredEscalation,
   hasNaturalEscalationMention,
   stripAllInternalBlocks,
@@ -53,6 +60,7 @@ export interface GuestControllerDeps {
   messenger: FeishuMessenger;
   queue: SerialTaskQueue;
   github: GitHubHostClient;
+  githubProxy?: Pick<GitHubReadOnlyProxyServer, 'getConnectionInfo'> | null;
   worktrees: WorktreeManager;
   activityTracker?: Pick<OwnerActivityTracker, 'ensureFresh' | 'readCurrentMarkdown'> | null;
   runnerFactory: (engine: SessionRecord['engine']) => AgentRunner;
@@ -143,13 +151,24 @@ export class GuestController {
       return;
     }
 
-    // Check PR links against allowedRepos whitelist upfront
+    // Check PR / Issue links against allowedRepos whitelist upfront
     const prLinks = extractGitHubPrLinks(text);
     const primaryPrLink = prLinks[0] ?? null;
     if (primaryPrLink && !isRepoAllowed(this.deps.config, primaryPrLink.fullRepo)) {
       await this.deps.messenger.sendTextToChat(
         event.chatId,
         `\`${primaryPrLink.fullRepo}\` 这边我没权限拉代码，你可以直接贴下相关片段或者问题描述，咱直接聊。`,
+        event.messageId
+      );
+      return;
+    }
+
+    const issueLinks = extractGitHubIssueLinks(text);
+    const primaryIssueLink = issueLinks[0] ?? null;
+    if (!primaryPrLink && primaryIssueLink && !isRepoAllowed(this.deps.config, primaryIssueLink.fullRepo)) {
+      await this.deps.messenger.sendTextToChat(
+        event.chatId,
+        `\`${primaryIssueLink.fullRepo}\` 这边我没权限访问，你可以直接贴下具体需求或问题描述，咱直接聊。`,
         event.messageId
       );
       return;
@@ -225,6 +244,7 @@ export class GuestController {
       kind,
       replyToMessageId: event.messageId,
       explicitPrLink: primaryPrLink,
+      explicitIssueLinks: issueLinks,
       forcePrRecheck: false,
     });
   }
@@ -318,6 +338,7 @@ export class GuestController {
     kind: TaskKind;
     replyToMessageId?: string;
     explicitPrLink: { fullRepo: string; prNumber: number; url: string } | null;
+    explicitIssueLinks?: ParsedIssueLink[];
     forcePrRecheck: boolean;
   }): Promise<void> {
     const { config, repo, messenger, queue } = this.deps;
@@ -364,11 +385,81 @@ export class GuestController {
         const latestSession = repo.getSessionById(params.session.id) ?? params.session;
         repo.updateTask(task.id, { status: 'running', startedAt: Date.now() });
 
+        const isGuestNonOwner =
+          Boolean(config.owner.openId) && !this.isOwnerUser(params.guestOpenId);
+        const shouldSendLiveReceipt =
+          isGuestNonOwner && config.ownerNotify.mode === 'live';
+
+        let liveReceiptEscalationId: string | null = null;
+        let resolvedRepoForAlert: string | null =
+          params.explicitPrLink?.fullRepo ??
+          params.explicitIssueLinks?.[0]?.fullRepo ??
+          latestSession.activeRepo ??
+          detectMentionedAllowedRepo(config, params.userMessage);
+
+        // If owner enabled `live` visibility mode, immediately send one compact in-place receipt card
+        // (unless this is a follow-up on a PR that already has an active owner escalation card).
+        const existingActivePrEsc =
+          params.explicitPrLink
+            ? repo.findActiveEscalationForPr(
+                params.explicitPrLink.fullRepo,
+                params.explicitPrLink.prNumber
+              )
+            : latestSession.activeRepo && latestSession.activePrNumber
+              ? repo.findActiveEscalationForPr(
+                  latestSession.activeRepo,
+                  latestSession.activePrNumber
+                )
+              : null;
+
+        if (shouldSendLiveReceipt && !existingActivePrEsc) {
+          try {
+            const receipt = repo.createEscalation({
+              sessionId: latestSession.id,
+              taskId: task.id,
+              kind: 'receipt',
+              status: 'running',
+              guestOpenId: params.guestOpenId,
+              guestName: params.guestName,
+              guestChatId: latestSession.chatId,
+              guestCardMessageId: params.replyToMessageId ?? null,
+              repo: resolvedRepoForAlert,
+              prNumber: params.explicitPrLink?.prNumber ?? latestSession.activePrNumber,
+              prUrl: params.explicitPrLink?.url ?? latestSession.activePrUrl,
+              prTitle: latestSession.activePrTitle,
+              brief: {
+                headline: params.userMessage.replace(/\s+/g, ' ').trim().slice(0, 60),
+                riskLevel: 'low',
+                conclusion: '',
+                verification: '执行中',
+                decisionNeeded: '',
+                guestMessage: params.userMessage.slice(0, 260),
+              },
+            });
+            const sent = await messenger.sendCardToOpenId(
+              config.owner.openId,
+              buildOwnerBriefCard({ escalation: receipt })
+            );
+            if (sent.messageId) {
+              repo.bindEscalationOwnerMessage(
+                receipt.id,
+                sent.chatId ?? repo.getOwnerChatId(),
+                sent.messageId,
+                true
+              );
+              liveReceiptEscalationId = receipt.id;
+            }
+          } catch (receiptErr) {
+            logger.warn('Failed to send live receipt card to owner (continuing task)', receiptErr);
+          }
+        }
+
         try {
           let cwd = latestSession.worktreePath || '';
           let bareRepoDir: string | null = null;
           let gitWorktreeAdminDir: string | null = null;
           let prContext: PrMetadata | null = null;
+          const fetchedIssues: IssueMetadata[] = [];
           let isPrReviewTurn = false;
           let incrementalInfo: {
             previousSha: string;
@@ -383,6 +474,7 @@ export class GuestController {
           // Case 1: Explicit PR link in this message
           if (params.explicitPrLink) {
             isPrReviewTurn = true;
+            resolvedRepoForAlert = params.explicitPrLink.fullRepo;
             prContext = await this.deps.github.fetchFullPrContext(
               params.explicitPrLink.fullRepo,
               params.explicitPrLink.prNumber
@@ -470,10 +562,12 @@ export class GuestController {
               gitWorktreeAdminDir = path.join(bareRepoDir, 'worktrees', path.basename(cwd));
             }
           } else {
-            // Case 3: Pure Q&A without an active PR — auto-mount whitelisted repo if mentioned
-            const mentionedRepo = detectMentionedAllowedRepo(config, params.userMessage);
+            // Case 3: Pure Q&A or Issue discussion without an active PR — auto-mount whitelisted repo if mentioned
+            const issueRepo = params.explicitIssueLinks?.[0]?.fullRepo ?? null;
+            const mentionedRepo = issueRepo ?? detectMentionedAllowedRepo(config, params.userMessage);
             const repoToMount = latestSession.activeRepo ?? mentionedRepo;
             if (repoToMount && isRepoAllowed(config, repoToMount)) {
+              resolvedRepoForAlert = repoToMount;
               if (!cwd) {
                 const wt = await this.deps.worktrees.prepareRepoDefaultWorktree(
                   repoToMount,
@@ -496,6 +590,38 @@ export class GuestController {
             }
           }
 
+          // Pre-fetch explicitly linked GitHub issues (plus sibling `#num` mentions in the same message)
+          const issueRepoForFetch =
+            params.explicitIssueLinks?.[0]?.fullRepo ?? resolvedRepoForAlert ?? latestSession.activeRepo;
+          if (
+            issueRepoForFetch &&
+            isRepoAllowed(config, issueRepoForFetch) &&
+            typeof this.deps.github.fetchIssueDetails === 'function'
+          ) {
+            const candidateIssueNumbers = new Set<number>();
+            for (const link of params.explicitIssueLinks ?? []) {
+              if (link.fullRepo.toLowerCase() === issueRepoForFetch.toLowerCase()) {
+                candidateIssueNumbers.add(link.issueNumber);
+              }
+            }
+            if ((params.explicitIssueLinks?.length ?? 0) > 0 || detectTaskAssignmentIntent(params.userMessage)) {
+              for (const n of extractHashNumberReferences(params.userMessage)) {
+                candidateIssueNumbers.add(n);
+              }
+            }
+            const numbersToFetch = [...candidateIssueNumbers].slice(0, 5);
+            if (numbersToFetch.length > 0) {
+              const results = await Promise.allSettled(
+                numbersToFetch.map((num) => this.deps.github.fetchIssueDetails(issueRepoForFetch, num))
+              );
+              for (const r of results) {
+                if (r.status === 'fulfilled') {
+                  fetchedIssues.push(r.value);
+                }
+              }
+            }
+          }
+
           const brainSnapshot = this.deps.brain.readSnapshot();
           const activitySummary = this.deps.activityTracker
             ? await this.deps.activityTracker.ensureFresh().catch((err) => {
@@ -504,6 +630,9 @@ export class GuestController {
               })
             : null;
           const pendingOwnerNotes = repo.consumePendingOwnerNotes(latestSession.id);
+          const recentGuestInteractions = this.isOwnerUser(params.guestOpenId)
+            ? repo.listRecentGuestEscalations(4, config.owner.openId)
+            : [];
           const strippedWithoutUrl = params.explicitPrLink
             ? params.userMessage.replace(params.explicitPrLink.url, '').trim()
             : params.userMessage.trim();
@@ -518,9 +647,9 @@ export class GuestController {
               prContext.state === 'OPEN'
           );
           const canAutoEscalate =
-            Boolean(config.owner.openId) &&
-            !this.isOwnerUser(params.guestOpenId) &&
-            config.escalation.mode !== 'off';
+            isGuestNonOwner && config.escalation.mode !== 'off';
+          const githubProxyConn =
+            config.githubReadProxy.enabled ? (this.deps.githubProxy?.getConnectionInfo() ?? null) : null;
 
           const refreshedSession = repo.getSessionById(latestSession.id) ?? latestSession;
           const prompt = buildGuestTurnPrompt({
@@ -531,12 +660,15 @@ export class GuestController {
             userMessage: params.userMessage,
             activeRepo: refreshedSession.activeRepo,
             pr: prContext,
+            issues: fetchedIssues,
             isBarePrLinkOnly,
             incrementalInfo,
             openPeerBotThreads,
             includeGitHubReviewOutput: shouldCollectGitHubReview,
             includeEscalationOutput: canAutoEscalate,
+            githubProxyAvailable: Boolean(githubProxyConn),
             pendingOwnerNotes,
+            recentGuestInteractions,
             activitySummary,
             activityFilePath: config.activity.enabled ? config.paths.activityFile : null,
           });
@@ -548,6 +680,7 @@ export class GuestController {
             cwd,
             bareRepoDir,
             gitWorktreeAdminDir,
+            githubProxy: githubProxyConn,
             prompt,
             signal,
           });
@@ -557,9 +690,12 @@ export class GuestController {
           const cleanAnswer = stripAllInternalBlocks(turnResult.answer, { streaming: false });
           const finalAnswerMarkdown = cleanAnswer || turnResult.answer.trim();
 
+          const meaningfulCommands = turnResult.executedCommands.filter(
+            (c) => c && c.trim() && c.trim() !== 'run_command'
+          );
           const verificationSummary =
-            turnResult.executedCommands.length > 0
-              ? turnResult.executedCommands.slice(-6).join('; ')
+            meaningfulCommands.length > 0
+              ? meaningfulCommands.slice(-6).join('; ')
               : '纯静态代码审查（未执行本地构建命令）';
 
           let githubReviewPayloadJson: string | null = null;
@@ -585,7 +721,7 @@ export class GuestController {
                 displayMarkdown: finalAnswerMarkdown,
                 structured: structuredReview,
                 openPeerBotThreads,
-                executedCommands: turnResult.executedCommands,
+                executedCommands: meaningfulCommands,
                 autoResolveThreads: config.githubReview.autoResolveThreads,
                 requestChangesOnBlocker: config.githubReview.requestChangesOnBlocker,
               });
@@ -606,7 +742,7 @@ export class GuestController {
             }
           }
 
-          // Determine whether to autonomously escalate to the owner
+          // Determine whether to autonomously escalate / create task handoff for the owner
           const resolvedEscalation = canAutoEscalate
             ? this.resolveEscalationDecision({
                 userMessage: params.userMessage,
@@ -614,6 +750,8 @@ export class GuestController {
                 signal: escalationSignal,
                 hasBlocker: Boolean(structuredReview?.hasBlocker),
                 pr: prContext,
+                issues: fetchedIssues,
+                explicitIssueLinks: params.explicitIssueLinks ?? [],
                 session: refreshedSession,
               })
             : null;
@@ -631,9 +769,11 @@ export class GuestController {
             !hasNaturalEscalationMention(colleagueReply, config.owner.name)
           ) {
             const noteLine =
-              resolvedEscalation.level === 'decision'
-                ? `这块我顺手同步给 ${config.owner.name} 了，等他看一眼确认完我告诉你。`
-                : `这块我顺手跟 ${config.owner.name} 同步了一声。`;
+              resolvedEscalation.level === 'task_assign'
+                ? `assign 和开工排期需要 ${config.owner.name} 本人确认一下，我已经把整理好的情况推给他了，他确认完我第一时间告诉你。`
+                : resolvedEscalation.level === 'decision'
+                  ? `这块我顺手同步给 ${config.owner.name} 了，等他看一眼确认完我告诉你。`
+                  : `这块我顺手跟 ${config.owner.name} 同步了一声。`;
             colleagueReply = `${colleagueReply}\n\n${noteLine}`;
           }
 
@@ -681,19 +821,24 @@ export class GuestController {
 
           await cleanupReaction();
 
-          // Deliver autonomous escalation to owner after replying to colleague
+          // Deliver autonomous escalation OR finalize live receipt in-place
           if (resolvedEscalation) {
             await this.deliverAutonomousEscalation({
               session: repo.getSessionById(refreshedSession.id) ?? refreshedSession,
               taskId: task.id,
               guestName: params.guestName,
+              guestMessage: params.userMessage,
+              botReply: finalAnswerMarkdown,
               guestReplyMessageId: sentMessageId || null,
+              liveReceiptEscalationId,
               level: resolvedEscalation.level,
               riskLevel: resolvedEscalation.riskLevel,
               headline: resolvedEscalation.headline,
               summary: resolvedEscalation.summary,
               reason: resolvedEscalation.reason,
               verificationSummary,
+              topicKey: resolvedEscalation.topicKey,
+              assignTarget: resolvedEscalation.assignTarget,
               pr: prContext
                 ? {
                     repo: prContext.repo,
@@ -703,6 +848,35 @@ export class GuestController {
                   }
                 : null,
             });
+          } else if (liveReceiptEscalationId) {
+            const updatedReceipt = repo.updateEscalationBrief(liveReceiptEscalationId, {
+              kind: 'receipt',
+              status: 'completed',
+              guestCardMessageId: sentMessageId || params.replyToMessageId || null,
+              repo: refreshedSession.activeRepo,
+              prNumber: prContext?.number ?? refreshedSession.activePrNumber,
+              prUrl: prContext?.url ?? refreshedSession.activePrUrl,
+              prTitle: prContext?.title ?? refreshedSession.activePrTitle,
+              brief: {
+                headline: params.userMessage.replace(/\s+/g, ' ').trim().slice(0, 60),
+                riskLevel: 'low',
+                conclusion: finalAnswerMarkdown.slice(0, 260),
+                verification: verificationSummary,
+                decisionNeeded: '',
+                guestMessage: params.userMessage.slice(0, 260),
+                botReply: finalAnswerMarkdown.slice(0, 300),
+              },
+            });
+            if (updatedReceipt && updatedReceipt.ownerBriefMessageId) {
+              await messenger
+                .patchCard(
+                  updatedReceipt.ownerBriefMessageId,
+                  buildOwnerBriefCard({ escalation: updatedReceipt })
+                )
+                .catch((patchErr) =>
+                  logger.warn('Failed to patch live receipt card after completion', patchErr)
+                );
+            }
           }
         } catch (err) {
           const isCancelled = signal.aborted;
@@ -717,13 +891,25 @@ export class GuestController {
 
           await cleanupReaction();
           if (!isCancelled) {
-            await messenger
-              .sendTextToChat(
-                latestSession.chatId,
-                `刚才看这块的时候卡住了，你可以再发一次或者直接找 ${config.owner.name} 看下。`,
-                params.replyToMessageId
-              )
-              .catch(() => {});
+            const fallbackReply = `刚才看这块的时候卡住了，你可以再发一次或者直接找 ${config.owner.name} 看下。`;
+            const fallbackMsgId = await messenger
+              .sendTextToChat(latestSession.chatId, fallbackReply, params.replyToMessageId)
+              .catch(() => '');
+
+            // Never swallow errors silently: alert owner with exact failure detail & takeover hook
+            if (isGuestNonOwner && config.ownerNotify.alertOnError) {
+              await this.deliverOwnerErrorAlert({
+                session: repo.getSessionById(latestSession.id) ?? latestSession,
+                taskId: task.id,
+                guestName: params.guestName,
+                guestMessage: params.userMessage,
+                guestReplyMessageId: fallbackMsgId || params.replyToMessageId || null,
+                repo: resolvedRepoForAlert,
+                errorText: errMsg,
+                fallbackReply,
+                liveReceiptEscalationId,
+              });
+            }
           }
         }
       },
@@ -736,23 +922,52 @@ export class GuestController {
     signal: StructuredEscalationSignal | null;
     hasBlocker: boolean;
     pr: PrMetadata | null;
+    issues: IssueMetadata[];
+    explicitIssueLinks: ParsedIssueLink[];
     session: SessionRecord;
   }): {
-    level: Exclude<EscalationDecisionLevel, 'none'>;
+    level: 'decision' | 'fyi' | 'task_assign';
     riskLevel: OwnerBriefPayload['riskLevel'];
     headline: string;
     summary: string;
     reason: string;
+    topicKey: string | null;
+    assignTarget?: TaskAssignPayload;
   } | null {
     const { config } = this.deps;
     const explicitAsk = detectExplicitColleagueEscalationRequest(
       params.userMessage,
       config.owner.name
     );
+    const taskAssignAsk = detectTaskAssignmentIntent(params.userMessage);
+
+    // Collect candidate issue numbers when colleague or model signals task assignment
+    const issueRepo =
+      params.signal?.repo ??
+      params.explicitIssueLinks[0]?.fullRepo ??
+      params.issues[0]?.repo ??
+      params.session.activeRepo;
+    const candidateIssueNums = new Set<number>();
+    for (const n of params.signal?.assignIssues ?? []) candidateIssueNums.add(n);
+    for (const link of params.explicitIssueLinks) {
+      if (!issueRepo || link.fullRepo.toLowerCase() === issueRepo.toLowerCase()) {
+        candidateIssueNums.add(link.issueNumber);
+      }
+    }
+    if (taskAssignAsk) {
+      for (const n of extractHashNumberReferences(params.userMessage)) {
+        candidateIssueNums.add(n);
+      }
+    }
+    const issueNumList = [...candidateIssueNums].slice(0, 8);
 
     let level: EscalationDecisionLevel = params.signal?.level ?? 'none';
-    if (explicitAsk || params.hasBlocker) {
-      level = 'decision';
+    if (taskAssignAsk && issueRepo && issueNumList.length > 0) {
+      level = 'task_assign';
+    } else if (explicitAsk || params.hasBlocker) {
+      if (level !== 'task_assign') {
+        level = 'decision';
+      }
     }
 
     if (level === 'none') return null;
@@ -760,14 +975,39 @@ export class GuestController {
       return null;
     }
 
+    const issueMetaMap = new Map(params.issues.map((iss) => [iss.number, iss]));
+    const assignTarget: TaskAssignPayload | undefined =
+      level === 'task_assign' && issueRepo && issueNumList.length > 0
+        ? {
+            repo: issueRepo,
+            issues: issueNumList.map((num) => {
+              const meta = issueMetaMap.get(num);
+              return {
+                number: num,
+                title: meta?.title,
+                url: meta?.url ?? `https://github.com/${issueRepo}/issues/${num}`,
+              };
+            }),
+          }
+        : undefined;
+
+    const topicKey =
+      params.pr
+        ? `pr:${params.pr.repo.toLowerCase()}#${params.pr.number}`
+        : assignTarget
+          ? `issues:${assignTarget.repo.toLowerCase()}:${[...issueNumList].sort((a, b) => a - b).join(',')}`
+          : null;
+
     const topicLabel =
       params.pr
         ? `${params.pr.repo}#${params.pr.number} ${params.pr.title}`.trim()
-        : params.session.activeRepo && params.session.activePrNumber
-          ? `${params.session.activeRepo}#${params.session.activePrNumber} ${params.session.activePrTitle || ''}`.trim()
-          : params.session.activeRepo
-            ? `${params.session.activeRepo} 技术讨论`
-            : '技术问题确认';
+        : assignTarget
+          ? `${assignTarget.repo} ${issueNumList.map((n) => `#${n}`).join('/')}`
+          : params.session.activeRepo && params.session.activePrNumber
+            ? `${params.session.activeRepo}#${params.session.activePrNumber} ${params.session.activePrTitle || ''}`.trim()
+            : params.session.activeRepo
+              ? `${params.session.activeRepo} 技术讨论`
+              : '技术问题确认';
 
     const fallbackBrief = buildFallbackOwnerBrief({
       topicLabel,
@@ -777,39 +1017,129 @@ export class GuestController {
 
     const riskLevel: OwnerBriefPayload['riskLevel'] = params.hasBlocker
       ? 'blocker'
-      : params.signal?.riskLevel ?? (level === 'decision' ? fallbackBrief.riskLevel : 'low');
+      : params.signal?.riskLevel ??
+        (level === 'task_assign' || level === 'decision' ? fallbackBrief.riskLevel : 'low');
 
     return {
       level,
       riskLevel,
-      headline: params.signal?.headline || fallbackBrief.headline,
+      headline:
+        params.signal?.headline ||
+        (level === 'task_assign' && assignTarget
+          ? `请求认领 ${issueNumList.map((n) => `#${n}`).join(' / ')}`
+          : fallbackBrief.headline),
       summary: params.signal?.summary || fallbackBrief.conclusion,
       reason:
         params.signal?.reason ||
-        (explicitAsk
-          ? `同事希望转告你：${params.userMessage.slice(0, 140)}`
-          : fallbackBrief.decisionNeeded),
+        (level === 'task_assign'
+          ? `同事希望你认领并排期执行上述 Issue，请确认是否 Assign 给你。`
+          : explicitAsk
+            ? `同事希望转告你：${params.userMessage.slice(0, 140)}`
+            : fallbackBrief.decisionNeeded),
+      topicKey,
+      assignTarget,
     };
+  }
+
+  private async deliverOwnerErrorAlert(params: {
+    session: SessionRecord;
+    taskId: string;
+    guestName: string;
+    guestMessage: string;
+    guestReplyMessageId: string | null;
+    repo: string | null;
+    errorText: string;
+    fallbackReply: string;
+    liveReceiptEscalationId: string | null;
+  }): Promise<void> {
+    const { config, repo, messenger } = this.deps;
+    if (!config.owner.openId) return;
+
+    try {
+      const brief: OwnerBriefPayload = {
+        headline: `${params.guestName} 的消息处理出错`,
+        riskLevel: 'high',
+        conclusion: params.errorText.slice(0, 260),
+        verification: '',
+        decisionNeeded: params.fallbackReply,
+        guestMessage: params.guestMessage.slice(0, 260),
+        errorDetail: params.errorText.slice(0, 320),
+      };
+
+      if (params.liveReceiptEscalationId) {
+        const updated = repo.updateEscalationBrief(params.liveReceiptEscalationId, {
+          kind: 'error',
+          status: 'failed',
+          brief,
+          taskId: params.taskId,
+          guestCardMessageId: params.guestReplyMessageId,
+          repo: params.repo ?? params.session.activeRepo,
+        });
+        if (updated && updated.ownerBriefMessageId) {
+          await messenger.patchCard(
+            updated.ownerBriefMessageId,
+            buildOwnerBriefCard({ escalation: updated })
+          );
+          return;
+        }
+      }
+
+      const alert = repo.createEscalation({
+        sessionId: params.session.id,
+        taskId: params.taskId,
+        kind: 'error',
+        status: 'failed',
+        guestOpenId: params.session.guestOpenId,
+        guestName: params.guestName,
+        guestChatId: params.session.chatId,
+        guestCardMessageId: params.guestReplyMessageId,
+        repo: params.repo ?? params.session.activeRepo,
+        prNumber: params.session.activePrNumber,
+        prUrl: params.session.activePrUrl,
+        prTitle: params.session.activePrTitle,
+        brief,
+      });
+
+      const sent = await messenger.sendCardToOpenId(
+        config.owner.openId,
+        buildOwnerBriefCard({ escalation: alert })
+      );
+      if (sent.messageId) {
+        repo.bindEscalationOwnerMessage(
+          alert.id,
+          sent.chatId ?? repo.getOwnerChatId(),
+          sent.messageId,
+          true
+        );
+      }
+    } catch (alertErr) {
+      logger.error('Failed to deliver error alert to owner', alertErr);
+    }
   }
 
   private async deliverAutonomousEscalation(params: {
     session: SessionRecord;
     taskId: string | null;
     guestName: string;
+    guestMessage?: string;
+    botReply?: string;
     guestReplyMessageId: string | null;
+    liveReceiptEscalationId?: string | null;
     level: EscalationKind;
     riskLevel: OwnerBriefPayload['riskLevel'];
     headline: string;
     summary: string;
     reason: string;
     verificationSummary: string | null;
+    topicKey?: string | null;
+    assignTarget?: TaskAssignPayload;
     pr: { repo: string; number: number; url: string; title: string | null } | null;
   }): Promise<void> {
     const { config, repo, messenger } = this.deps;
     if (!config.owner.openId) return;
 
     try {
-      const targetRepo = params.pr?.repo ?? params.session.activeRepo;
+      const targetRepo = params.pr?.repo ?? params.assignTarget?.repo ?? params.session.activeRepo;
       const targetPrNumber = params.pr?.number ?? params.session.activePrNumber;
       const targetPrUrl = params.pr?.url ?? params.session.activePrUrl;
       const targetPrTitle = params.pr?.title ?? params.session.activePrTitle;
@@ -820,19 +1150,30 @@ export class GuestController {
         conclusion: params.summary.slice(0, 260),
         verification: params.verificationSummary || '未执行本地命令',
         decisionNeeded: params.reason.slice(0, 260),
+        ...(params.guestMessage ? { guestMessage: params.guestMessage.slice(0, 260) } : {}),
+        ...(params.botReply ? { botReply: params.botReply.slice(0, 300) } : {}),
+        ...(params.assignTarget ? { assignTarget: params.assignTarget } : {}),
       };
 
-      // Deduplicate active escalations for the same PR or same session
+      // Deduplicate active escalations ONLY for the same PR or the exact same topicKey
+      // (never overwrite an unrelated earlier escalation in the same chat session!).
       const existing =
         targetRepo && targetPrNumber
           ? repo.findActiveEscalationForPr(targetRepo, targetPrNumber)
-          : repo.findActiveEscalationForSession(params.session.id);
+          : params.topicKey
+            ? repo.findActiveEscalationForTopic(params.session.id, params.topicKey)
+            : null;
 
       if (existing) {
-        const upgradingFromFyi = existing.kind === 'fyi' && params.level === 'decision';
+        const upgradingFromFyi =
+          existing.kind === 'fyi' && (params.level === 'decision' || params.level === 'task_assign');
         const nextKind: EscalationKind =
-          existing.kind === 'decision' || params.level === 'decision' ? 'decision' : 'fyi';
-        const nextStatus = nextKind === 'decision' ? 'pending' : 'fyi';
+          existing.kind === 'task_assign' || params.level === 'task_assign'
+            ? 'task_assign'
+            : existing.kind === 'decision' || params.level === 'decision'
+              ? 'decision'
+              : 'fyi';
+        const nextStatus = nextKind === 'fyi' ? 'fyi' : 'pending';
 
         const updated = repo.updateEscalationBrief(existing.id, {
           kind: nextKind,
@@ -840,6 +1181,11 @@ export class GuestController {
           brief,
           taskId: params.taskId,
           guestCardMessageId: params.guestReplyMessageId,
+          repo: targetRepo,
+          prNumber: targetPrNumber,
+          prUrl: targetPrUrl,
+          prTitle: targetPrTitle,
+          topicKey: params.topicKey ?? existing.topicKey,
         });
 
         if (updated && updated.ownerBriefMessageId) {
@@ -848,7 +1194,25 @@ export class GuestController {
             .catch((err) => logger.warn('Failed to patch existing owner escalation card', err));
         }
 
-        // If an earlier FYI escalated to a real decision, ping owner cleanly once
+        // If this turn also had a live receipt card, mark it cleanly as completed
+        if (params.liveReceiptEscalationId && params.liveReceiptEscalationId !== existing.id) {
+          const doneReceipt = repo.updateEscalationBrief(params.liveReceiptEscalationId, {
+            kind: 'receipt',
+            status: 'completed',
+            guestCardMessageId: params.guestReplyMessageId,
+            brief: {
+              ...brief,
+              botReply: params.botReply?.slice(0, 260) ?? brief.conclusion,
+            },
+          });
+          if (doneReceipt?.ownerBriefMessageId) {
+            await messenger
+              .patchCard(doneReceipt.ownerBriefMessageId, buildOwnerBriefCard({ escalation: doneReceipt }))
+              .catch(() => {});
+          }
+        }
+
+        // If an earlier FYI escalated to a real decision/task_assign, ping owner cleanly once
         if (upgradingFromFyi && updated) {
           const sent = await messenger.sendCardToOpenId(
             config.owner.openId,
@@ -866,6 +1230,29 @@ export class GuestController {
         return;
       }
 
+      // If this turn already sent a live receipt card to the owner, upgrade THAT SAME card in-place!
+      if (params.liveReceiptEscalationId) {
+        const nextStatus = params.level === 'fyi' ? 'fyi' : 'pending';
+        const upgraded = repo.updateEscalationBrief(params.liveReceiptEscalationId, {
+          kind: params.level,
+          status: nextStatus,
+          brief,
+          taskId: params.taskId,
+          guestCardMessageId: params.guestReplyMessageId,
+          repo: targetRepo,
+          prNumber: targetPrNumber,
+          prUrl: targetPrUrl,
+          prTitle: targetPrTitle,
+          topicKey: params.topicKey ?? null,
+        });
+        if (upgraded && upgraded.ownerBriefMessageId) {
+          await messenger
+            .patchCard(upgraded.ownerBriefMessageId, buildOwnerBriefCard({ escalation: upgraded }))
+            .catch((err) => logger.warn('Failed to upgrade live receipt card to escalation', err));
+          return;
+        }
+      }
+
       const escalation = repo.createEscalation({
         sessionId: params.session.id,
         taskId: params.taskId,
@@ -878,6 +1265,7 @@ export class GuestController {
         prNumber: targetPrNumber,
         prUrl: targetPrUrl,
         prTitle: targetPrTitle,
+        topicKey: params.topicKey ?? null,
         brief,
       });
 

@@ -87,7 +87,11 @@ export class PeerBotRouter {
     }
 
     // Owner-only card actions
-    if (action === 'dismiss_escalation' || action === 'revert_brain_mutation') {
+    if (
+      action === 'dismiss_escalation' ||
+      action === 'assign_issues' ||
+      action === 'revert_brain_mutation'
+    ) {
       if (!this.isOwner(event.operatorOpenId)) {
         return {
           toast: { type: 'warning', content: '仅本人可执行该操作' },
@@ -100,6 +104,16 @@ export class PeerBotRouter {
           void this.deps.ownerController.handleDismissEscalation(escalationId, event.messageId);
         }
         return { toast: { type: 'success', content: '已标记为已处理，不再提醒' } };
+      }
+
+      if (action === 'assign_issues') {
+        const escalationId = String(event.value.escalationId ?? '');
+        if (escalationId) {
+          void this.deps.ownerController
+            .handleAssignIssues(escalationId, event.messageId)
+            .catch((err) => logger.error('assign_issues failed', err));
+        }
+        return { toast: { type: 'info', content: '正在执行 GitHub Assign 并通知同事...' } };
       }
 
       if (action === 'revert_brain_mutation') {

@@ -1,12 +1,14 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { PeerBotConfig } from '../config.js';
+import type { GitHubProxyConnectionInfo } from '../workspace/github-ro-proxy.js';
 import { ensureDir } from '../utils/paths.js';
 
 export interface SandboxEnvOptions {
   config: PeerBotConfig;
   sessionId: string;
   extraBinDirs?: string[];
+  githubProxy?: GitHubProxyConnectionInfo | null;
 }
 
 /**
@@ -27,6 +29,7 @@ export function buildSanitizedGuestEnv(opts: SandboxEnvOptions): Record<string, 
 
   const realHome = os.homedir();
   const pathEntries = [
+    path.join(sandboxHomeDir, 'bin'),
     ...extraBinDirs,
     path.join(realHome, '.local', 'bin'),
     path.join(realHome, 'Library', 'pnpm', 'bin'),
@@ -73,6 +76,11 @@ export function buildSanitizedGuestEnv(opts: SandboxEnvOptions): Record<string, 
     RAYON_NUM_THREADS: '2',
     UV_THREADPOOL_SIZE: '4',
   };
+
+  if (opts.githubProxy?.url && opts.githubProxy?.token) {
+    env.PEER_BOT_GH_PROXY_URL = opts.githubProxy.url;
+    env.PEER_BOT_GH_PROXY_TOKEN = opts.githubProxy.token;
+  }
 
   // Optional proxy or custom LLM endpoint passthrough (never GitHub/Feishu/Cloud tokens)
   const safePassthroughKeys = [

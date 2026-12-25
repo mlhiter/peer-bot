@@ -3,7 +3,7 @@ import { stripGitHubReviewBlock } from '../workspace/github-review.js';
 
 export const ESCALATION_JSON_FENCE_TAG = 'peer-bot-escalation';
 
-export type EscalationDecisionLevel = 'none' | 'fyi' | 'decision';
+export type EscalationDecisionLevel = 'none' | 'fyi' | 'decision' | 'task_assign';
 
 export interface StructuredEscalationSignal {
   level: EscalationDecisionLevel;
@@ -11,6 +11,8 @@ export interface StructuredEscalationSignal {
   headline: string;
   summary: string;
   reason: string;
+  assignIssues?: number[];
+  repo?: string;
 }
 
 const COMPLETE_ESCALATION_FENCE_REGEX = /```peer-bot-escalation(?:\s+json)?\s*\r?\n([\s\S]*?)```/gi;
@@ -39,6 +41,9 @@ function normalizeLevel(raw: unknown): EscalationDecisionLevel {
   const v = String(raw ?? '')
     .trim()
     .toLowerCase();
+  if (v === 'task_assign' || v === 'assign' || v === 'handoff' || v === 'task') {
+    return 'task_assign';
+  }
   if (
     v === 'decision' ||
     v === 'escalate' ||
@@ -94,6 +99,22 @@ export function extractStructuredEscalation(rawAnswer: string): {
     const headline = String(parsed.headline ?? '').trim().slice(0, 80);
     const summary = String(parsed.summary ?? parsed.conclusion ?? '').trim().slice(0, 260);
     const reason = String(parsed.reason ?? parsed.decisionNeeded ?? '').trim().slice(0, 260);
+    const repo =
+      typeof parsed.repo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(parsed.repo.trim())
+        ? parsed.repo.trim()
+        : undefined;
+    const rawIssues = Array.isArray(parsed.assignIssues)
+      ? parsed.assignIssues
+      : Array.isArray(parsed.issues)
+        ? parsed.issues
+        : [];
+    const assignIssues = [
+      ...new Set(
+        rawIssues
+          .map((item) => Number.parseInt(String(item).replace(/^#/, ''), 10))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      ),
+    ];
 
     return {
       displayMarkdown,
@@ -103,6 +124,8 @@ export function extractStructuredEscalation(rawAnswer: string): {
         headline,
         summary,
         reason,
+        ...(assignIssues.length > 0 ? { assignIssues } : {}),
+        ...(repo ? { repo } : {}),
       },
     };
   } catch {
@@ -139,6 +162,22 @@ export function detectExplicitColleagueEscalationRequest(
     /(?:转给|转交)(?:本人|老板)/i,
   ];
 
+  return patterns.some((re) => re.test(text));
+}
+
+/**
+ * Detects when a colleague is trying to assign an issue / dispatch a work task to the owner via the bot.
+ */
+export function detectTaskAssignmentIntent(userMessage: string): boolean {
+  const text = userMessage.trim();
+  if (!text) return false;
+
+  const patterns = [
+    /\bassign\b/i,
+    /(?:指派|分派|派活|派给|转派|认领).{0,12}(?:自己|你|他|一下|这个|这些|issue)/i,
+    /(?:把|将).{0,24}(?:issue|任务|需求|单子).{0,16}(?:assign|指派|认领|接一下|接了|开始执行|开始做|安排一下)/i,
+    /(?:开始执行|开始干|开始做|着手处理|尽快开工|拉个分支做)/i,
+  ];
   return patterns.some((re) => re.test(text));
 }
 
